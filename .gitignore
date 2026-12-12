@@ -1,0 +1,39 @@
+# Compiled & Build Outputs
+target/
+build/
+dist/
+out/
+*.class
+*.jar
+*.war
+*.ear
+
+# Node / Frontend
+node_modules/
+.vite/
+*.local
+
+# IDEs & Editors
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.classpath
+.project
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Logs & Temp
+*.log
+logs/
+tmp/
+
+# OS Files
+.DS_Store
+Thumbs.db
+desktop.ini
