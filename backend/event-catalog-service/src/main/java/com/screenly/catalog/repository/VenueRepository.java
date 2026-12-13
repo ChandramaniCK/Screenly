@@ -14,4 +14,6 @@ public interface VenueRepository extends JpaRepository<Venue, UUID> {
 
     @EntityGraph(attributePaths = {"city"})
     List<Venue> findAllByOrderByNameAsc();
+
+    boolean existsByCityId(UUID cityId);
 }

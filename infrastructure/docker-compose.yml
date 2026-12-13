@@ -3,7 +3,7 @@ services:
     image: postgres:16-alpine
     container_name: screenly-postgres
     environment:
-      POSTGRES_USER: screenly
+      POSTGRES_USER: ${DB_USER:-screenly}
       POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set}
       POSTGRES_DB: postgres
     ports:

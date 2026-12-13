@@ -6,10 +6,16 @@ import com.screenly.catalog.dto.request.CreateEventRequest;
 import com.screenly.catalog.dto.request.CreateScreenRequest;
 import com.screenly.catalog.dto.request.CreateShowRequest;
 import com.screenly.catalog.dto.request.CreateVenueRequest;
+import com.screenly.catalog.dto.request.UpdateCityRequest;
 import com.screenly.catalog.dto.request.UpdateEventRequest;
+import com.screenly.catalog.dto.request.UpdateScreenRequest;
+import com.screenly.catalog.dto.request.UpdateSeatTemplatesRequest;
+import com.screenly.catalog.dto.request.UpdateShowRequest;
+import com.screenly.catalog.dto.request.UpdateVenueRequest;
 import com.screenly.catalog.dto.response.CityResponse;
 import com.screenly.catalog.dto.response.EventResponse;
 import com.screenly.catalog.dto.response.ScreenResponse;
+import com.screenly.catalog.dto.response.SeatTemplateResponse;
 import com.screenly.catalog.dto.response.ShowResponse;
 import com.screenly.catalog.dto.response.VenueResponse;
 import com.screenly.catalog.entity.City;
@@ -30,8 +36,10 @@ import com.screenly.catalog.repository.ScreenSeatTemplateRepository;
 import com.screenly.catalog.repository.ShowRepository;
 import com.screenly.catalog.repository.VenueRepository;
 import com.screenly.catalog.service.CatalogService;
+import com.screenly.common.dto.PageResponse;
 import com.screenly.common.event.KafkaTopics;
 import com.screenly.common.event.payload.ShowCreatedEvent;
+import com.screenly.common.exception.BadRequestException;
 import com.screenly.common.exception.ConflictException;
 import com.screenly.common.exception.ResourceNotFoundException;
 import lombok.RequiredArgsConstructor;
@@ -48,6 +56,7 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -93,6 +102,42 @@ public class CatalogServiceImpl implements CatalogService {
     }
 
     @Override
+    @Caching(evict = {
+            @CacheEvict(value = RedisCacheConfig.CACHE_CITIES, allEntries = true),
+            @CacheEvict(value = RedisCacheConfig.CACHE_EVENT_SHOWS, allEntries = true)
+    })
+    @Transactional
+    public CityResponse updateCity(UUID cityId, UpdateCityRequest request) {
+        City city = cityRepository.findById(cityId)
+                .orElseThrow(() -> new ResourceNotFoundException("City not found: " + cityId));
+        String normalizedName = request.name().trim();
+        if (cityRepository.existsByNameIgnoreCaseAndIdNot(normalizedName, cityId)) {
+            throw new ConflictException("CITY_EXISTS", "City already exists: " + normalizedName);
+        }
+        city.setName(normalizedName);
+        city.setState(request.state().trim());
+        city.setActive(request.active());
+        return catalogMapper.toCityResponse(cityRepository.save(city));
+    }
+
+    @Override
+    @Caching(evict = {
+            @CacheEvict(value = RedisCacheConfig.CACHE_CITIES, allEntries = true),
+            @CacheEvict(value = RedisCacheConfig.CACHE_EVENT_SHOWS, allEntries = true)
+    })
+    @Transactional
+    public void deleteCity(UUID cityId) {
+        City city = cityRepository.findById(cityId)
+                .orElseThrow(() -> new ResourceNotFoundException("City not found: " + cityId));
+        if (venueRepository.existsByCityId(cityId)) {
+            city.setActive(false);
+            cityRepository.save(city);
+        } else {
+            cityRepository.delete(city);
+        }
+    }
+
+    @Override
     @Transactional(readOnly = true)
     public List<VenueResponse> listVenues(String city) {
         List<Venue> venues = (city != null && !city.isBlank())
@@ -115,8 +160,26 @@ public class CatalogServiceImpl implements CatalogService {
     }
 
     @Override
+    @CacheEvict(value = RedisCacheConfig.CACHE_EVENT_SHOWS, allEntries = true)
+    @Transactional
+    public VenueResponse updateVenue(UUID venueId, UpdateVenueRequest request) {
+        Venue venue = venueRepository.findById(venueId)
+                .orElseThrow(() -> new ResourceNotFoundException("Venue not found: " + venueId));
+        City city = cityRepository.findById(request.cityId())
+                .orElseThrow(() -> new ResourceNotFoundException("City not found: " + request.cityId()));
+
+        venue.setCity(city);
+        venue.setName(request.name().trim());
+        venue.setAddress(request.address().trim());
+        return catalogMapper.toVenueResponse(venueRepository.save(venue));
+    }
+
+    @Override
     @Transactional(readOnly = true)
     public List<ScreenResponse> listScreensByVenue(UUID venueId) {
+        if (!venueRepository.existsById(venueId)) {
+            throw new ResourceNotFoundException("Venue not found: " + venueId);
+        }
         return screenRepository.findAllByVenueIdOrderByNameAsc(venueId)
                 .stream()
                 .map(catalogMapper::toScreenResponse)
@@ -143,20 +206,108 @@ public class CatalogServiceImpl implements CatalogService {
     }
 
     @Override
+    @CacheEvict(value = RedisCacheConfig.CACHE_EVENT_SHOWS, allEntries = true)
+    @Transactional
+    public ScreenResponse updateScreen(UUID screenId, UpdateScreenRequest request) {
+        Screen screen = screenRepository.findWithVenueAndCityById(screenId)
+                .orElseThrow(() -> new ResourceNotFoundException("Screen not found: " + screenId));
+        screen.setName(request.name().trim());
+        return catalogMapper.toScreenResponse(screenRepository.save(screen));
+    }
+
+    @Override
     @Transactional(readOnly = true)
-    public List<EventResponse> searchEvents(String city, EventCategory category, LocalDate date, String query) {
+    public List<SeatTemplateResponse> getSeatTemplates(UUID screenId) {
+        if (!screenRepository.existsById(screenId)) {
+            throw new ResourceNotFoundException("Screen not found: " + screenId);
+        }
+        return seatTemplateRepository.findAllByScreenIdOrderByRowLabelAscColumnNumberAsc(screenId)
+                .stream()
+                .map(catalogMapper::toSeatTemplateResponse)
+                .toList();
+    }
+
+    @Override
+    @Transactional
+    public List<SeatTemplateResponse> updateSeatTemplates(UUID screenId, UpdateSeatTemplatesRequest request) {
+        Screen screen = screenRepository.findWithVenueAndCityById(screenId)
+                .orElseThrow(() -> new ResourceNotFoundException("Screen not found: " + screenId));
+
+        Set<String> seenSeatNumbers = new HashSet<>();
+        List<ScreenSeatTemplate> updated = new ArrayList<>(request.seats().size());
+        for (UpdateSeatTemplatesRequest.SeatTemplateItem item : request.seats()) {
+            String normalizedSeat = item.seatNumber().trim().toUpperCase();
+            if (!seenSeatNumbers.add(normalizedSeat)) {
+                throw new BadRequestException("DUPLICATE_SEAT", "Duplicate seat number in template: " + normalizedSeat);
+            }
+            updated.add(ScreenSeatTemplate.builder()
+                    .screen(screen)
+                    .seatNumber(normalizedSeat)
+                    .rowLabel(item.rowLabel().trim().toUpperCase())
+                    .columnNumber(item.columnNumber())
+                    .seatTier(item.seatTier().trim().toUpperCase())
+                    .defaultPrice(item.defaultPrice().setScale(2, RoundingMode.HALF_UP))
+                    .build());
+        }
+
+        seatTemplateRepository.deleteAllByScreenId(screenId);
+        seatTemplateRepository.flush();
+        List<ScreenSeatTemplate> saved = seatTemplateRepository.saveAll(updated);
+
+        screen.setTotalSeats(saved.size());
+        screenRepository.save(screen);
+
+        return saved.stream()
+                .sorted(Comparator.comparing(ScreenSeatTemplate::getRowLabel)
+                        .thenComparingInt(ScreenSeatTemplate::getColumnNumber))
+                .map(catalogMapper::toSeatTemplateResponse)
+                .toList();
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public PageResponse<EventResponse> searchEvents(
+            String city,
+            EventCategory category,
+            LocalDate date,
+            String query,
+            int page,
+            int size,
+            String sortBy,
+            String sortDir
+    ) {
         Set<UUID> matchingShowEventIds = resolveShowEventFilter(city, date);
         String loweredQuery = (query != null && !query.isBlank()) ? query.trim().toLowerCase() : null;
 
-        return eventRepository.findAllByStatusOrderByCreatedAtDesc(EventStatus.ACTIVE)
+        Comparator<Event> comparator = buildEventComparator(sortBy, sortDir);
+
+        List<EventResponse> filtered = eventRepository.findAllByStatusOrderByCreatedAtDesc(EventStatus.ACTIVE)
                 .stream()
                 .filter(e -> category == null || e.getCategory() == category)
                 .filter(e -> matchingShowEventIds == null || matchingShowEventIds.contains(e.getId()))
                 .filter(e -> loweredQuery == null
                         || e.getTitle().toLowerCase().contains(loweredQuery)
                         || e.getDescription().toLowerCase().contains(loweredQuery))
+                .sorted(comparator)
                 .map(catalogMapper::toEventResponse)
                 .toList();
+
+        int safePage = Math.max(page, 0);
+        int safeSize = Math.min(Math.max(size, 1), 100);
+        int totalElements = filtered.size();
+        int totalPages = totalElements == 0 ? 0 : (int) Math.ceil((double) totalElements / safeSize);
+        int fromIndex = Math.min(safePage * safeSize, totalElements);
+        int toIndex = Math.min(fromIndex + safeSize, totalElements);
+        boolean last = totalPages == 0 || safePage >= totalPages - 1;
+
+        return new PageResponse<>(
+                filtered.subList(fromIndex, toIndex),
+                safePage,
+                safeSize,
+                totalElements,
+                totalPages,
+                last
+        );
     }
 
     @Override
@@ -224,15 +375,30 @@ public class CatalogServiceImpl implements CatalogService {
     @Override
     @Cacheable(
             value = RedisCacheConfig.CACHE_EVENT_SHOWS,
-            key = "#eventId + ':' + (#city == null ? '' : #city.toLowerCase()) + ':' + (#date == null ? '' : #date)"
+            key = "#eventId + ':' + (#city == null ? '' : #city.toLowerCase()) + ':' + (#date == null ? '' : #date) + ':' + (#venueId == null ? '' : #venueId)"
     )
     @Transactional(readOnly = true)
-    public List<ShowResponse> listShowsForEvent(UUID eventId, String city, LocalDate date) {
+    public List<ShowResponse> listShowsForEvent(UUID eventId, String city, LocalDate date, UUID venueId) {
         if (!eventRepository.existsById(eventId)) {
             throw new ResourceNotFoundException("Event not found: " + eventId);
         }
         return showRepository.findAllByEventIdAndStatusOrderByStartTimeAsc(eventId, ShowStatus.SCHEDULED)
                 .stream()
+                .filter(s -> city == null || city.isBlank()
+                        || s.getScreen().getVenue().getCity().getName().equalsIgnoreCase(city.trim()))
+                .filter(s -> date == null || s.getShowDate().equals(date))
+                .filter(s -> venueId == null || s.getScreen().getVenue().getId().equals(venueId))
+                .map(catalogMapper::toShowResponse)
+                .toList();
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<ShowResponse> listShows(String city, LocalDate date, UUID venueId, UUID eventId) {
+        return showRepository.findAllByStatusOrderByStartTimeAsc(ShowStatus.SCHEDULED)
+                .stream()
+                .filter(s -> eventId == null || s.getEvent().getId().equals(eventId))
+                .filter(s -> venueId == null || s.getScreen().getVenue().getId().equals(venueId))
                 .filter(s -> city == null || city.isBlank()
                         || s.getScreen().getVenue().getCity().getName().equalsIgnoreCase(city.trim()))
                 .filter(s -> date == null || s.getShowDate().equals(date))
@@ -254,6 +420,9 @@ public class CatalogServiceImpl implements CatalogService {
     public ShowResponse createShow(CreateShowRequest request, String correlationId) {
         Event event = eventRepository.findById(request.eventId())
                 .orElseThrow(() -> new ResourceNotFoundException("Event not found: " + request.eventId()));
+        if (event.getStatus() != EventStatus.ACTIVE) {
+            throw new BadRequestException("EVENT_ARCHIVED", "Cannot schedule a show for an archived event");
+        }
         Screen screen = screenRepository.findWithVenueAndCityById(request.screenId())
                 .orElseThrow(() -> new ResourceNotFoundException("Screen not found: " + request.screenId()));
 
@@ -315,6 +484,47 @@ public class CatalogServiceImpl implements CatalogService {
         );
 
         return catalogMapper.toShowResponse(savedShow);
+    }
+
+    @Override
+    @CacheEvict(value = RedisCacheConfig.CACHE_EVENT_SHOWS, allEntries = true)
+    @Transactional
+    public ShowResponse updateShow(UUID showId, UpdateShowRequest request) {
+        Show show = showRepository.findDetailedById(showId)
+                .orElseThrow(() -> new ResourceNotFoundException("Show not found: " + showId));
+
+        Instant startTime = request.startTime();
+        Instant endTime = startTime.plus(show.getEvent().getDurationMinutes(), ChronoUnit.MINUTES);
+
+        if (request.status() == ShowStatus.SCHEDULED) {
+            boolean overlaps = showRepository.existsByScreenIdAndStatusAndIdNotAndStartTimeLessThanAndEndTimeGreaterThan(
+                    show.getScreen().getId(), ShowStatus.SCHEDULED, showId, endTime, startTime
+            );
+            if (overlaps) {
+                throw new ConflictException("SHOW_OVERLAP", "Screen already has a scheduled show during this time window");
+            }
+        }
+
+        show.setShowDate(startTime.atZone(ZoneOffset.UTC).toLocalDate());
+        show.setStartTime(startTime);
+        show.setEndTime(endTime);
+        show.setPriceMultiplier(request.priceMultiplier().setScale(2, RoundingMode.HALF_UP));
+        show.setStatus(request.status());
+
+        return catalogMapper.toShowResponse(showRepository.save(show));
+    }
+
+    private Comparator<Event> buildEventComparator(String sortBy, String sortDir) {
+        String normalizedField = sortBy == null ? "createdAt" : sortBy.trim().toLowerCase();
+        Comparator<Event> comparator = switch (normalizedField) {
+            case "title" -> Comparator.comparing(e -> e.getTitle().toLowerCase());
+            case "baseprice", "price" -> Comparator.comparing(Event::getBasePrice);
+            default -> Comparator.comparing(Event::getCreatedAt);
+        };
+        if ("asc".equalsIgnoreCase(sortDir)) {
+            return comparator;
+        }
+        return comparator.reversed();
     }
 
     private Set<UUID> resolveShowEventFilter(String city, LocalDate date) {

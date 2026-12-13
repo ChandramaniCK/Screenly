@@ -21,6 +21,9 @@ public interface ShowRepository extends JpaRepository<Show, UUID> {
     @EntityGraph(attributePaths = {"event", "screen", "screen.venue", "screen.venue.city"})
     List<Show> findAllByEventIdAndStatusOrderByStartTimeAsc(UUID eventId, ShowStatus status);
 
+    @EntityGraph(attributePaths = {"event", "screen", "screen.venue", "screen.venue.city"})
+    List<Show> findAllByStatusOrderByStartTimeAsc(ShowStatus status);
+
     @Query("""
             SELECT DISTINCT s.event.id FROM Show s
             WHERE s.status = com.screenly.catalog.entity.ShowStatus.SCHEDULED
@@ -46,6 +49,14 @@ public interface ShowRepository extends JpaRepository<Show, UUID> {
     boolean existsByScreenIdAndStatusAndStartTimeLessThanAndEndTimeGreaterThan(
             UUID screenId,
             ShowStatus status,
+            Instant endTime,
+            Instant startTime
+    );
+
+    boolean existsByScreenIdAndStatusAndIdNotAndStartTimeLessThanAndEndTimeGreaterThan(
+            UUID screenId,
+            ShowStatus status,
+            UUID id,
             Instant endTime,
             Instant startTime
     );

@@ -3,11 +3,13 @@ package com.screenly.catalog.mapper;
 import com.screenly.catalog.dto.response.CityResponse;
 import com.screenly.catalog.dto.response.EventResponse;
 import com.screenly.catalog.dto.response.ScreenResponse;
+import com.screenly.catalog.dto.response.SeatTemplateResponse;
 import com.screenly.catalog.dto.response.ShowResponse;
 import com.screenly.catalog.dto.response.VenueResponse;
 import com.screenly.catalog.entity.City;
 import com.screenly.catalog.entity.Event;
 import com.screenly.catalog.entity.Screen;
+import com.screenly.catalog.entity.ScreenSeatTemplate;
 import com.screenly.catalog.entity.Show;
 import com.screenly.catalog.entity.Venue;
 import org.springframework.stereotype.Component;
@@ -81,6 +83,18 @@ public class CatalogMapper {
                 show.getPriceMultiplier(),
                 effectiveBase,
                 show.getStatus()
+        );
+    }
+
+    public SeatTemplateResponse toSeatTemplateResponse(ScreenSeatTemplate template) {
+        return new SeatTemplateResponse(
+                template.getId(),
+                template.getScreen().getId(),
+                template.getSeatNumber(),
+                template.getRowLabel(),
+                template.getColumnNumber(),
+                template.getSeatTier(),
+                template.getDefaultPrice()
         );
     }
 }

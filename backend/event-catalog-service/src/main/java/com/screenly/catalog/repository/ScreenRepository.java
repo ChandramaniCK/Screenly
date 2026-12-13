@@ -13,5 +13,6 @@ public interface ScreenRepository extends JpaRepository<Screen, UUID> {
     @EntityGraph(attributePaths = {"venue", "venue.city"})
     Optional<Screen> findWithVenueAndCityById(UUID id);
 
+    @EntityGraph(attributePaths = {"venue"})
     List<Screen> findAllByVenueIdOrderByNameAsc(UUID venueId);
 }

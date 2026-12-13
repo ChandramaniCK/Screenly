@@ -52,23 +52,6 @@ public class UserController {
             @RequestHeader(value = SecurityHeaders.HEADER_CORRELATION_ID, required = false) String correlationId
     ) {
         UUID userId = UUID.fromString(authentication.getName());
-        Error starting ApplicationContext. To display the condition evaluation report re-run your application with 'debug' enabled.
-        2026-12-12T06:27:54.171+05:30 ERROR 21304 --- [api-gateway] [           main] o.s.b.d.LoggingFailureAnalysisReporter   :
-
-***************************
-        APPLICATION FAILED TO START
-***************************
-
-        Description:
-
-        Web server failed to start. Port 8080 was already in use.
-
-        Action:
-
-        Identify and stop the process that's listening on port 8080 or configure this application to listen on another port.
-
-
-        Process finished with exit code 1
         return ResponseEntity.ok(ApiResponse.ok(
                 userService.updateProfile(userId, request),
                 "Profile updated successfully",

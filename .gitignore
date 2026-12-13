@@ -27,11 +27,32 @@ node_modules/
 .env
 .env.*
 !.env.example
+*credentials*.md
+*credentials*.txt
+credentials.*
+*secrets*.md
+*secrets*.txt
+secrets.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.crt
+*.csr
+*.der
 
-# Logs & Temp
+# Logs, Temp & Agent Artifacts
 *.log
+*.tmp
+*.bak
+*.orig
 logs/
 tmp/
+.claude/
+.gemini/
+.antigravity/
+agent-logs/
 
 # OS Files
 .DS_Store

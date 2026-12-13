@@ -36,9 +36,8 @@ All external client traffic enters through **API Gateway (`http://localhost:8080
 
 ## Phase 1: User Service & API Gateway Endpoints
 
-Default seeded development admin (when `screenly.admin.seed-enabled=true`):
-- Email: `admin@screenly.dev`
-- Password: `Admin@12345`
+Default seeded development admin (when `screenly.admin.seed-enabled=true` and `SCREENLY_ADMIN_PASSWORD` is configured):
+- Email configured via `SCREENLY_ADMIN_EMAIL` (default `admin@screenly.dev`)
 
 ### Authentication (`/api/auth/**` — Public)
 
@@ -58,11 +57,46 @@ Default seeded development admin (when `screenly.admin.seed-enabled=true`):
 
 ---
 
+## Phase 2: Event Catalog Service Endpoints
+
+### Public Catalog (`/api/catalog/**` — Public)
+
+| Method | Path | Query / Params | Response |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/catalog/cities` | — | `200 OK` — `ApiResponse<List<CityResponse>>` (cached in Redis) |
+| `GET` | `/api/catalog/venues` | `?city=` | `200 OK` — `ApiResponse<List<VenueResponse>>` |
+| `GET` | `/api/catalog/venues/{venueId}/screens` | Path `UUID` | `200 OK` — `ApiResponse<List<ScreenResponse>>` |
+| `GET` | `/api/catalog/screens/{screenId}/seats` | Path `UUID` | `200 OK` — `ApiResponse<List<SeatTemplateResponse>>` |
+| `GET` | `/api/catalog/events` | `?city=&category=&date=YYYY-MM-DD&q=&page=0&size=20&sortBy=createdAt&sortDir=desc` | `200 OK` — `ApiResponse<PageResponse<EventResponse>>` |
+| `GET` | `/api/catalog/events/{eventId}` | Path `UUID` | `200 OK` — `ApiResponse<EventResponse>` (cached in Redis) |
+| `GET` | `/api/catalog/events/{eventId}/shows` | `?city=&date=YYYY-MM-DD&venueId=` | `200 OK` — `ApiResponse<List<ShowResponse>>` (cached in Redis) |
+| `GET` | `/api/catalog/shows` | `?city=&date=YYYY-MM-DD&venueId=&eventId=` | `200 OK` — `ApiResponse<List<ShowResponse>>` |
+| `GET` | `/api/catalog/shows/{showId}` | Path `UUID` | `200 OK` — `ApiResponse<ShowResponse>` |
+
+### Admin Catalog (`/api/admin/catalog/**` — `ADMIN` Role Required)
+
+| Method | Path | Request Body | Response |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/admin/catalog/cities` | `{ name, state }` | `201 Created` — `ApiResponse<CityResponse>` |
+| `PUT` | `/api/admin/catalog/cities/{cityId}` | `{ name, state, active }` | `200 OK` — `ApiResponse<CityResponse>` |
+| `DELETE` | `/api/admin/catalog/cities/{cityId}` | — | `200 OK` — Deactivates if venues exist, deletes otherwise |
+| `POST` | `/api/admin/catalog/venues` | `{ cityId, name, address }` | `201 Created` — `ApiResponse<VenueResponse>` |
+| `PUT` | `/api/admin/catalog/venues/{venueId}` | `{ cityId, name, address }` | `200 OK` — `ApiResponse<VenueResponse>` |
+| `POST` | `/api/admin/catalog/screens` | `{ venueId, name, rows, seatsPerRow, regularPrice, premiumPrice, vipPrice }` | `201 Created` — `ApiResponse<ScreenResponse>` |
+| `PUT` | `/api/admin/catalog/screens/{screenId}` | `{ name }` | `200 OK` — `ApiResponse<ScreenResponse>` |
+| `PUT` | `/api/admin/catalog/screens/{screenId}/seats` | `{ seats: [{ seatNumber, rowLabel, columnNumber, seatTier, defaultPrice }] }` | `200 OK` — `ApiResponse<List<SeatTemplateResponse>>` |
+| `POST` | `/api/admin/catalog/events` | `{ title, category, description, language, durationMinutes, ageRating, posterUrl?, basePrice }` | `201 Created` — `ApiResponse<EventResponse>` |
+| `PUT` | `/api/admin/catalog/events/{eventId}` | `{ title, category, description, language, durationMinutes, ageRating, posterUrl?, basePrice, status }` | `200 OK` — `ApiResponse<EventResponse>` |
+| `DELETE` | `/api/admin/catalog/events/{eventId}` | — | `200 OK` — Archives event (`ARCHIVED`) |
+| `POST` | `/api/admin/catalog/shows` | `{ eventId, screenId, startTime, priceMultiplier? }` | `201 Created` — `ApiResponse<ShowResponse>` (+ Outbox `ShowCreatedEvent`) |
+| `PUT` | `/api/admin/catalog/shows/{showId}` | `{ startTime, priceMultiplier, status }` | `200 OK` — `ApiResponse<ShowResponse>` |
+
+---
+
 ## Upcoming Service Routes
 
 | Service | Base Path | Auth | Planned Phase |
 | :--- | :--- | :--- | :--- |
-| `event-catalog-service` | `/api/catalog/**`, `/api/admin/catalog/**` | Public (read) / `ADMIN` (write) | Phase 2 |
 | `seat-inventory-service` | `/api/inventory/**` | Public (seat map) / Internal | Phase 3 |
 | `booking-service` | `/api/bookings/**` | `USER`, `ADMIN` | Phase 4 |
 | `payment-service` | `/api/payments/**` | `USER`, `ADMIN` | Phase 5 |

@@ -65,3 +65,18 @@ Chronological record of architectural decisions, implementations, and verificati
   - Authenticated `GET /api/users/me` through `api-gateway` returned HTTP `200`.
   - Requests with a missing JWT returned HTTP `401`.
   - Requests with an invalid JWT returned HTTP `401`.
+
+---
+
+## 2026-12-13 — Phase 2: Event Catalog Service Completed
+
+- **Audit & Recovery Fix**:
+  - Removed an accidental console log snippet in `user-service` `UserController.java` that blocked compilation during reactor testing.
+- **Completed `event-catalog-service` (`8082`)**:
+  - Added missing admin update/delete DTOs (`UpdateCityRequest`, `UpdateVenueRequest`, `UpdateScreenRequest`, `UpdateSeatTemplatesRequest`, `UpdateShowRequest`, `SeatTemplateResponse`) and extended `CatalogMapper` and repositories (`CityRepository`, `VenueRepository`, `ScreenRepository`, `ScreenSeatTemplateRepository`, `ShowRepository`).
+  - Extended `CatalogService` / `CatalogServiceImpl` with city update/soft-delete, venue/screen/seat-template updates, paginated & sorted `searchEvents`, flexible show filtering (`city`, `date`, `venueId`, `eventId`), show update with overlap checking, and Redis cache eviction across mutations.
+  - Added `PublicCatalogController` (`/api/catalog/**`) and `AdminCatalogController` (`/api/admin/catalog/**`, protected by `hasRole('ADMIN')`), `CatalogDataSeeder` (gated by `screenly.catalog.seed-enabled`), `@EnableCaching` & `@EnableScheduling` on `EventCatalogServiceApplication`, and malformed-input handling in `GlobalExceptionHandler`.
+- **Automated Verification**:
+  - `mvn -f backend/pom.xml validate` — `BUILD SUCCESS` (`1.492s`, all 9 modules).
+  - `mvn -f backend/pom.xml clean test` — `BUILD SUCCESS` (`28.694s`, `42/42` tests passing: `3` `screenly-common`, `7` `api-gateway`, `13` `user-service`, `19` `event-catalog-service`).
+  - Live PostgreSQL, Redis, and Kafka runtime verification for `event-catalog-service` has not been executed yet and remains pending manual testing.

@@ -9,4 +9,6 @@ import java.util.UUID;
 public interface ScreenSeatTemplateRepository extends JpaRepository<ScreenSeatTemplate, UUID> {
 
     List<ScreenSeatTemplate> findAllByScreenIdOrderByRowLabelAscColumnNumberAsc(UUID screenId);
+
+    void deleteAllByScreenId(UUID screenId);
 }

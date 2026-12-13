@@ -14,4 +14,6 @@ public interface CityRepository extends JpaRepository<City, UUID> {
     Optional<City> findByNameIgnoreCase(String name);
 
     boolean existsByNameIgnoreCase(String name);
+
+    boolean existsByNameIgnoreCaseAndIdNot(String name, UUID id);
 }
