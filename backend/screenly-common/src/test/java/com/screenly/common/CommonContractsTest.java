@@ -11,15 +11,21 @@ import com.screenly.common.event.KafkaTopics;
 import com.screenly.common.event.payload.BookingCreatedEvent;
 import com.screenly.common.exception.ConflictException;
 import com.screenly.common.exception.ResourceNotFoundException;
+import com.screenly.common.exception.TooManyRequestsException;
+import com.screenly.common.security.CorrelationIdUtils;
+import com.screenly.common.security.InternalIdentityAssertionService;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CommonContractsTest {
 
@@ -97,5 +103,65 @@ class CommonContractsTest {
         assertThat(conflict.getErrorCode()).isEqualTo("SEAT_LOCKED");
         assertThat(KafkaTopics.BOOKING_CREATED + KafkaTopics.DLT_SUFFIX)
                 .isEqualTo("screenly.booking.created.DLT");
+        assertThat(new TooManyRequestsException("ACTIVE_BOOKING_LIMIT_EXCEEDED", "Too many bookings").getStatus())
+                .isEqualTo(429);
+    }
+
+    @Test
+    void internalIdentityAssertionAndCorrelationUtilsShouldEnforceSignaturesExpiryAndSanitization() {
+        String secret = "test-internal-assertion-secret-min-32-chars!!";
+        Instant fixedNow = Instant.parse("2026-12-14T10:00:00Z");
+        InternalIdentityAssertionService signer = new InternalIdentityAssertionService(
+                secret, 60L, 15L, Clock.fixed(fixedNow, ZoneOffset.UTC)
+        );
+        UUID userId = UUID.randomUUID();
+        String token = signer.sign(userId, "role_admin ", "admin@screenly.dev", "post", "/api/bookings");
+
+        InternalIdentityAssertionService.VerifiedIdentity verified =
+                signer.verify(token, "POST", "/api/bookings");
+        assertThat(verified.userId()).isEqualTo(userId);
+        assertThat(verified.role()).isEqualTo("ADMIN");
+        assertThat(verified.email()).isEqualTo("admin@screenly.dev");
+
+        // Wrong path / forged / expired fail cleanly
+        assertThatThrownBy(() -> signer.verify(token, "POST", "/api/bookings/other"))
+                .isInstanceOf(InternalIdentityAssertionService.InvalidAssertionException.class);
+        assertThatThrownBy(() -> signer.verify(token + "tamper", "POST", "/api/bookings"))
+                .isInstanceOf(InternalIdentityAssertionService.InvalidAssertionException.class);
+
+        InternalIdentityAssertionService laterVerifier = new InternalIdentityAssertionService(
+                secret, 60L, 15L, Clock.fixed(fixedNow.plusSeconds(61), ZoneOffset.UTC)
+        );
+        assertThatThrownBy(() -> laterVerifier.verify(token, "POST", "/api/bookings"))
+                .isInstanceOf(InternalIdentityAssertionService.InvalidAssertionException.class);
+
+        // Clock skew: +15s ahead accepted, +16s ahead rejected
+        InternalIdentityAssertionService futureWithinSkewSigner = new InternalIdentityAssertionService(
+                secret, 60L, 15L, Clock.fixed(fixedNow.plusSeconds(15), ZoneOffset.UTC)
+        );
+        InternalIdentityAssertionService fixedVerifier = new InternalIdentityAssertionService(
+                secret, 60L, 15L, Clock.fixed(fixedNow, ZoneOffset.UTC)
+        );
+        String futureAllowed = futureWithinSkewSigner.sign(userId, "USER", "u@screenly.dev", "GET", "/api/bookings");
+        assertThat(fixedVerifier.verify(futureAllowed, "GET", "/api/bookings").userId()).isEqualTo(userId);
+
+        InternalIdentityAssertionService futureBeyondSkewSigner = new InternalIdentityAssertionService(
+                secret, 60L, 15L, Clock.fixed(fixedNow.plusSeconds(16), ZoneOffset.UTC)
+        );
+        String futureRejected = futureBeyondSkewSigner.sign(userId, "USER", "u@screenly.dev", "GET", "/api/bookings");
+        assertThatThrownBy(() -> fixedVerifier.verify(futureRejected, "GET", "/api/bookings"))
+                .isInstanceOf(InternalIdentityAssertionService.InvalidAssertionException.class);
+
+        // Secrets shorter than 32 bytes or null are rejected fail-closed
+        assertThatThrownBy(() -> new InternalIdentityAssertionService(null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new InternalIdentityAssertionService("short-secret-under-32-bytes"))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Correlation sanitization blocks CRLF and oversized values
+        assertThat(CorrelationIdUtils.resolveOrGenerate("  valid-corr_123  ")).isEqualTo("valid-corr_123");
+        assertThat(CorrelationIdUtils.sanitizeOrNull("bad\r\ninjected")).isNull();
+        assertThat(CorrelationIdUtils.sanitizeOrNull("a".repeat(129))).isNull();
+        assertThat(CorrelationIdUtils.resolveOrGenerate("bad\r\ninjected")).hasSize(36);
     }
 }

@@ -77,6 +77,7 @@ Default seeded development admin (when `screenly.admin.seed-enabled=true` and `S
 
 | Method | Path | Request Body | Response |
 | :--- | :--- | :--- | :--- |
+| `GET` | `/api/admin/catalog/cities` | — | `200 OK` — `ApiResponse<List<CityResponse>>` |
 | `POST` | `/api/admin/catalog/cities` | `{ name, state }` | `201 Created` — `ApiResponse<CityResponse>` |
 | `PUT` | `/api/admin/catalog/cities/{cityId}` | `{ name, state, active }` | `200 OK` — `ApiResponse<CityResponse>` |
 | `DELETE` | `/api/admin/catalog/cities/{cityId}` | — | `200 OK` — Deactivates if venues exist, deletes otherwise |
@@ -93,11 +94,41 @@ Default seeded development admin (when `screenly.admin.seed-enabled=true` and `S
 
 ---
 
+## Phase 3: Booking Service Endpoints (`/api/bookings/**` — Authenticated `USER`, `ADMIN`)
+
+All Booking Service endpoints authenticate requests via Gateway-injected identity headers (`X-User-Id`, `X-User-Email`, `X-User-Role`) paired with the HMAC-SHA256 signed `X-Internal-Auth` assertion verified by `GatewayHeaderAuthFilter` (direct requests lacking a valid signed assertion receive `401 INVALID_INTERNAL_AUTH`). `X-Correlation-Id` values must match `^[A-Za-z0-9_-]{1,128}$` (invalid or CRLF-containing values are replaced with generated UUIDs). Client-supplied user IDs, seat prices, or total amounts are never trusted.
+
+| Method | Path | Role | Request / Query | Response |
+| :--- | :--- | :--- | :--- | :--- |
+| `POST` | `/api/bookings` | `USER`, `ADMIN` | Header `Idempotency-Key` (optional, max 128 chars); Body `{ showId, seatNumbers }` (`1..10` seats) | `201 Created` on initial creation, `200 OK` on idempotent replay — `ApiResponse<BookingResponse>`; `400` on invalid seat/past show/oversized `Idempotency-Key`; `404` if show not found; `409 IDEMPOTENCY_KEY_REUSED` if key reused with different payload; `409 BOOKING_STATE_CONFLICT` if cancelled/expired mid-flight; `429 ACTIVE_BOOKING_LIMIT_EXCEEDED` when user reaches `screenly.booking.max-active-per-user` (default `3` across `PENDING_SEAT_LOCK` and `AWAITING_PAYMENT`); `503` if Catalog returns invalid/incomplete show or seat metadata or Inventory fails/times out |
+| `GET` | `/api/bookings` | `USER`, `ADMIN` | `?page=0&size=20&sortBy=createdAt&sortDir=desc` (`page >= 0`, `1 <= size <= 50`; allowed `sortBy`: `createdAt`, `updatedAt`, `showStartTime`, `status`; `sortDir`: `asc`, `desc`) | `200 OK` — `ApiResponse<PageResponse<BookingResponse>>`; `400 VALIDATION_FAILED` / `INVALID_PAGINATION` / `INVALID_SORT` on invalid parameters |
+| `GET` | `/api/bookings/{bookingId}` | Owner or `ADMIN` | Path `UUID` | `200 OK` — `ApiResponse<BookingResponse>` |
+| `GET` | `/api/bookings/reference/{bookingReference}` | Owner or `ADMIN` | Path `String` (`^[A-Za-z0-9-]+$`, max 32 chars, e.g. `SCR-20261214-...`) | `200 OK` — `ApiResponse<BookingResponse>` |
+| `POST` | `/api/bookings/{bookingId}/cancel` | Owner or `ADMIN` | Optional `{ reason? }` (max 255 chars) | `200 OK` — `ApiResponse<BookingResponse>` |
+
+### Gateway Access Control for `/api/inventory/**` & Internal Booking-to-Inventory Path
+
+- **External clients through `api-gateway`**: Only `GET /api/inventory/shows/**` is publicly permitted. Any request (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) to `/api/inventory/reservations/**` or any other non-public `/api/inventory/**` path is blocked at `api-gateway` with HTTP `403 FORBIDDEN`, regardless of whether the caller is unauthenticated, `USER`, or `ADMIN`. Ambiguous or traversal paths (dot segments, encoded traversal/separators, backslashes, duplicate slashes, matrix parameters) are rejected fail-closed with HTTP `400 BAD_REQUEST`.
+- **Note on Phase 1–2 Services**: `api-gateway` signs `X-Internal-Auth` for all authenticated downstream routes; `booking-service` verifies `X-Internal-Auth`, whereas `user-service` (`8081`) and `event-catalog-service` (`8082`) currently rely on network isolation behind `api-gateway` and do not yet validate `X-Internal-Auth` directly.
+- **Internal `booking-service` -> `seat-inventory-service` calls**: Performed over the private internal service endpoint (`INVENTORY_SERVICE_HOST`:`INVENTORY_SERVICE_PORT`), outside database transactions, never through public user JWTs.
+
+### Reservation Coordination Modes & Phase 4 Inventory Contract
+
+- **`SYNC_HTTP` (default)**: `booking-service` persists `PENDING_SEAT_LOCK` without queuing `SeatReservationRequestedEvent` or `BookingCreatedEvent`, invokes `POST /api/inventory/reservations` outside any DB transaction, transitions to `AWAITING_PAYMENT` + enqueues `BookingCreatedEvent` (lifecycle fact) on success, or marks `FAILED` on `400`/`404`/`409` with zero reservation events left in the outbox.
+- **`ASYNC_EVENT`**: `booking-service` persists `PENDING_SEAT_LOCK` + enqueues `SeatReservationRequestedEvent` on `screenly.booking.seat-reservation-requested`, and awaits `SeatsReservedEvent` / `SeatsReservationFailedEvent` from `seat-inventory-service` before emitting `BookingCreatedEvent`.
+
+| Method | Path | Headers | Request Body | Response |
+| :--- | :--- | :--- | :--- | :--- |
+| `POST` | `/api/inventory/reservations` | `Idempotency-Key`, `X-Correlation-Id` | `{ bookingId, showId, seatNumbers, ttlSeconds }` | `200`/`201` — `{ bookingId, showId, status: "RESERVED", reservedSeats, lockExpiresAt }` (`409` conflict, `400` bad request, `404` show not found, `5xx`/timeout → ambiguous outcome) |
+| `GET` | `/api/inventory/reservations/{bookingId}` | `X-Correlation-Id` | — | `200 OK` — `{ bookingId, showId, status: "RESERVED\|RELEASED\|EXPIRED\|CONFIRMED", reservedSeats, lockExpiresAt }`; `404 Not Found` → distinct `NOT_FOUND`; `5xx`/timeout/malformed → retryable `DownstreamServiceException` (`503`) |
+| `POST` | `/api/inventory/reservations/{bookingId}/release` | `Idempotency-Key`, `X-Correlation-Id` | `{ reason }` | `200 OK` → `RELEASED`; `404 Not Found` → `ALREADY_ABSENT`; `409 Conflict` → permanently confirmed (non-retryable); `400` → invalid request; `5xx`/timeout → retryable `503` |
+
+---
+
 ## Upcoming Service Routes
 
 | Service | Base Path | Auth | Planned Phase |
 | :--- | :--- | :--- | :--- |
-| `seat-inventory-service` | `/api/inventory/**` | Public (seat map) / Internal | Phase 3 |
-| `booking-service` | `/api/bookings/**` | `USER`, `ADMIN` | Phase 4 |
+| `seat-inventory-service` | `/api/inventory/shows/**` (`GET` only) | Public (seat map); `/api/inventory/reservations/**` blocked at Gateway (`403`) | Phase 4 |
 | `payment-service` | `/api/payments/**` | `USER`, `ADMIN` | Phase 5 |
 | `notification-service` | `/api/notifications/**` | `USER`, `ADMIN` | Phase 6 |

@@ -54,37 +54,51 @@ Screenly/
 
 ---
 
-## Services Overview
+## Services Overview & Implementation Status
 
-| Service | Port | Responsibility | Owned Database |
-| :--- | :--- | :--- | :--- |
-| `api-gateway` | `8080` | Edge routing, CORS, JWT validation, correlation ID propagation | — |
-| `user-service` | `8081` | Registration, login, BCrypt hashing, JWT issuance, RBAC (`USER`, `ADMIN`), profiles | `screenly_users` |
-| `event-catalog-service` | `8082` | Movies/events, cities, venues, screens, shows, search/filtering, Redis cache | `screenly_catalog` |
-| `booking-service` | `8083` | Booking creation, Saga tracking, timeout sweeper, history | `screenly_bookings` |
-| `seat-inventory-service` | `8084` | Seat availability, 5-min Redis Lua locks, DB seat state, expiration sweeper | `screenly_inventory` |
-| `payment-service` | `8085` | Idempotent simulated payments, status tracking, success/failure events | `screenly_payments` |
-| `notification-service` | `8086` | Ticket generation, confirmation & payment-failure emails via SMTP | `screenly_notifications` |
+| Service | Port | Responsibility | Owned Database | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `api-gateway` | `8080` | Edge routing, CORS, JWT validation, raw-path canonicalization, external `/api/inventory/**` restriction, correlation ID propagation, `X-Internal-Auth` signing | — | Implemented (Phases 1, 3.5.1) |
+| `user-service` | `8081` | Registration, login, BCrypt hashing, JWT issuance, RBAC (`USER`, `ADMIN`), profiles | `screenly_users` (`V1`) | Implemented (Phase 1) |
+| `event-catalog-service` | `8082` | Movies/events, cities, venues, screens, seat templates, shows, search/filtering, Redis cache, `ShowCreatedEvent` outbox | `screenly_catalog` (`V1`) | Implemented (Phase 2) |
+| `booking-service` | `8083` | Booking creation/retrieval/cancel, `Idempotency-Key`, advisory-lock user quota, `SYNC_HTTP`/`ASYNC_EVENT` reservation modes, Saga consumers, lease-based outbox relay, expiry & stale-lock recovery | `screenly_bookings` (`V1`–`V4`) | Implemented (Phase 3) |
+| `seat-inventory-service` | `8084` | Seat availability, 5-min Redis Lua locks, DB seat state, expiration sweeper | `screenly_inventory` | Skeleton (Phase 4 pending) |
+| `payment-service` | `8085` | Idempotent simulated payments, status tracking, success/failure events | `screenly_payments` | Skeleton (Phase 5 pending) |
+| `notification-service` | `8086` | Ticket generation, confirmation & payment-failure emails via SMTP | `screenly_notifications` | Skeleton (Phase 6 pending) |
+
+`frontend/` currently contains skeleton folders only (Phase 7 pending). Future media/poster object storage (MinIO) remains deferred outside `booking-service`.
 
 ---
 
 ## Quick Start (Infrastructure & Build)
 
-1. Start local backing infrastructure (PostgreSQL, Kafka, Kafka UI, Redis, Mailpit):
-   ```powershell
-   docker compose -f infrastructure/docker-compose.yml up -d
+1. Copy `.env.example` to `.env` at the repository root and set required local secrets (`DB_PASSWORD`, `SCREENLY_JWT_SECRET`, `SCREENLY_INTERNAL_AUTH_SECRET`, `SCREENLY_ADMIN_PASSWORD`):
+   ```cmd
+   copy .env.example .env
    ```
-2. Validate, compile, and run unit/slice tests across backend modules:
-   ```powershell
+2. Start backing infrastructure containers (PostgreSQL, Redis, Kafka, Kafka UI, Mailpit):
+   ```cmd
+   docker compose --env-file .env -f infrastructure/docker-compose.yml up -d
+   ```
+3. In Windows Command Prompt (`cmd.exe`), load `.env` into your current session before running Maven builds or Spring Boot services:
+   ```cmd
+   for /f "usebackq tokens=1,* delims==" %A in (".env") do @if not "%A"=="" if not "%A:~0,1%"=="#" if not "%B"=="" set "%A=%B"
+   ```
+4. Validate, run the full test suite (Docker Desktop required for Testcontainers PostgreSQL/Redis/Kafka suites), and build JAR packages:
+   ```cmd
    mvn -f backend/pom.xml validate
-   mvn -f backend/pom.xml clean compile
-   mvn -f backend/pom.xml test
+   mvn -f backend/pom.xml clean test
+   mvn -f backend/pom.xml clean package -DskipTests
    ```
-3. Run Phase 1 services locally (after infrastructure containers are up):
-   ```powershell
+5. Start implemented services locally in order (separate CMD terminals with `.env` loaded):
+   ```cmd
    mvn -f backend/pom.xml -pl user-service spring-boot:run
+   mvn -f backend/pom.xml -pl event-catalog-service spring-boot:run
+   mvn -f backend/pom.xml -pl booking-service spring-boot:run
    mvn -f backend/pom.xml -pl api-gateway spring-boot:run
    ```
+
+See [Windows Setup Guide](docs/SETUP_GUIDE.md) for detailed environment variables and IntelliJ IDEA setup.
 
 ---
 

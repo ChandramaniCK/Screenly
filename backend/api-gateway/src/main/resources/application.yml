@@ -64,3 +64,6 @@ management:
 screenly:
   jwt:
     secret: ${SCREENLY_JWT_SECRET}
+  internal-auth:
+    secret: ${SCREENLY_INTERNAL_AUTH_SECRET}
+    max-age-seconds: ${SCREENLY_INTERNAL_AUTH_MAX_AGE_SECONDS:60}

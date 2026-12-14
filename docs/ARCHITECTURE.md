@@ -44,46 +44,52 @@ Screenly is an event-driven microservices platform built with **Java 21**, **Spr
 
 | Service | Port | Core Responsibilities |
 | :--- | :--- | :--- |
-| **API Gateway** (`api-gateway`) | `8080` | Single external entry point. Handles CORS, request routing, JWT signature validation, RBAC pre-checks, correlation ID injection (`X-Correlation-Id`), and identity header propagation (`X-User-Id`, `X-User-Email`, `X-User-Role`). |
+| **API Gateway** (`api-gateway`) | `8080` | Single external entry point. Handles CORS, request routing, JWT signature validation, RBAC & internal-route pre-checks (blocks external `/api/inventory/**` except `GET /api/inventory/shows/**`), sanitized correlation ID injection (`X-Correlation-Id`), identity header stripping/propagation (`X-User-Id`, `X-User-Email`, `X-User-Role`), and HMAC-SHA256 internal identity assertion signing (`X-Internal-Auth`). |
 | **User Service** (`user-service`) | `8081` | User registration, login, BCrypt password hashing, JWT issuance, profile retrieval/update, and role management (`USER`, `ADMIN`). |
 | **Event Catalog Service** (`event-catalog-service`) | `8082` | CRUD for movies, comedy shows, concerts, theatre performances, and live events; manages cities, venues, screens/halls, seat layout templates, and show timings; search & filter by city, category, and date; Redis read caching; emits `ShowCreatedEvent`. |
-| **Booking Service** (`booking-service`) | `8083` | Booking creation, unique booking reference generation (`SCR-YYYYMMDD-XXXX`), Saga state tracking (`PENDING_SEAT_LOCK` → `AWAITING_PAYMENT` → `CONFIRMED` / `CANCELLED` / `FAILED` / `EXPIRED`), user booking history, and fallback booking timeout sweeper. |
-| **Seat Inventory Service** (`seat-inventory-service`) | `8084` | Maintains per-show seat availability (`AVAILABLE`, `LOCKED`, `BOOKED`), enforces 5-minute atomic Redis Lua seat locks, prevents double-booking, runs scheduled DB lock expiration sweeper, confirms seats on payment, and releases seats on failure/expiry. |
-| **Payment Service** (`payment-service`) | `8085` | Processes simulated payments, enforces duplicate-payment prevention via `Idempotency-Key` and unique `booking_id`, caches valid booking payment expectations from `SeatsReservedEvent`, tracks payment status, and emits `PaymentSuccessEvent` / `PaymentFailedEvent`. |
-| **Notification Service** (`notification-service`) | `8086` | Generates ticket confirmation payloads/codes and sends booking confirmation and payment failure emails asynchronously via SMTP (Mailpit in dev), decoupled from booking transactions. |
+| **Booking Service** (`booking-service`) | `8083` | Booking creation, unique booking reference generation (`SCR-YYYYMMDD-XXXXXXXX`), `Idempotency-Key` enforcement, advisory-lock per-user active booking quota (`429`), Saga state tracking (`PENDING_SEAT_LOCK` → `AWAITING_PAYMENT` → `CONFIRMED` / `CANCELLED` / `FAILED` / `EXPIRED`), `SYNC_HTTP` & `ASYNC_EVENT` reservation coordination, lease-based outbox relay, expiry sweeper, durable `SEAT_RELEASE` recovery, and stale `PENDING_SEAT_LOCK` reconciliation. |
+| **Seat Inventory Service** (`seat-inventory-service`) | `8084` *(Phase 4 pending)* | Maintains per-show seat availability (`AVAILABLE`, `LOCKED`, `BOOKED`), enforces 5-minute atomic Redis Lua seat locks, prevents double-booking, runs scheduled DB lock expiration sweeper, confirms seats on payment, and releases seats on failure/expiry. |
+| **Payment Service** (`payment-service`) | `8085` *(Phase 5 pending)* | Processes simulated payments, enforces duplicate-payment prevention via `Idempotency-Key` and unique `booking_id`, caches valid booking payment expectations from `SeatsReservedEvent`, tracks payment status, and emits `PaymentSuccessEvent` / `PaymentFailedEvent`. |
+| **Notification Service** (`notification-service`) | `8086` *(Phase 6 pending)* | Generates ticket confirmation payloads/codes and sends booking confirmation and payment failure emails asynchronously via SMTP (Mailpit in dev), decoupled from booking transactions. |
+
+**Implemented vs. Deferred Scope**: `api-gateway`, `user-service`, `event-catalog-service`, and `booking-service` are implemented and verified through Phase 3.6. `seat-inventory-service`, `payment-service`, `notification-service`, `frontend/`, and MinIO poster/media storage remain planned for Phases 4–7 and are isolated from `booking-service`.
 
 ---
 
 ## 3. Inter-Service Communication (REST vs Kafka)
 
 ### Synchronous REST (External Client → Gateway → Services)
-- Used strictly for user-initiated queries and commands requiring immediate HTTP feedback:
+- Used for direct synchronous calls where external client feedback or low-latency internal service queries are required:
   - Auth & profile operations (`user-service`)
   - Browsing/searching cities, events, shows, and admin catalog management (`event-catalog-service`)
-  - Querying live seat availability map (`seat-inventory-service`)
+  - Public read-only live seat availability lookup (`GET /api/inventory/shows/**` via `api-gateway`)
   - Initiating a booking (`POST /api/bookings`), polling/fetching booking details (`GET /api/bookings/{id}`), cancelling a booking (`booking-service`)
   - Submitting a payment (`POST /api/payments`) and checking payment status (`payment-service`)
   - Viewing user notification/ticket records (`notification-service`)
-- **Rule**: Services do **not** chain synchronous REST calls during the booking/payment transaction path. Where catalog metadata is needed for booking display, `booking-service` stores the snapshot or fetches read-only catalog metadata with timeouts/circuit-breakers outside the Saga commit path.
+- **Internal Service-to-Service Path**: Internal reservation, lookup, and release routes (`/api/inventory/reservations/**`, and any future internal routes outside `GET /api/inventory/shows/**`) are blocked externally at `api-gateway` (`403 FORBIDDEN`) for all callers (unauthenticated, `USER`, `ADMIN`). `booking-service` calls `seat-inventory-service` directly over the internal Docker/service network (`INVENTORY_SERVICE_HOST`:`INVENTORY_SERVICE_PORT`).
+- **Rule**: Services do **not** chain synchronous REST calls during DB transactions. Catalog reads, reservation/release HTTP calls, and recovery lookups execute outside database transactions.
 
 ### Asynchronous Kafka Events (Service ↔ Service)
-- Used for all cross-service state propagation and Saga orchestration:
-  - Catalog → Inventory (`ShowCreatedEvent`)
-  - Booking ↔ Inventory (`BookingCreatedEvent`, `SeatsReservedEvent`, `SeatsReservationFailedEvent`, `SeatsExpiredEvent`, `BookingCancelledEvent`)
-  - Payment → Inventory & Booking & Notification (`PaymentSuccessEvent`, `PaymentFailedEvent`)
-  - Booking → Notification (`BookingConfirmedEvent`, `BookingCancelledEvent`, `BookingExpiredEvent`)
+- Used for cross-service state propagation and asynchronous Saga orchestration:
+  - Catalog → Inventory (`ShowCreatedEvent` on `screenly.catalog.show-created`)
+  - Booking ↔ Inventory:
+    - `ASYNC_EVENT` reservation trigger: `SeatReservationRequestedEvent` (`screenly.booking.seat-reservation-requested`) → `SeatsReservedEvent` / `SeatsReservationFailedEvent`
+    - Lifecycle & compensation events: `BookingCreatedEvent` (emitted upon entering `AWAITING_PAYMENT`), `SeatsExpiredEvent`, `BookingCancelledEvent`, `BookingExpiredEvent`
+  - Payment *(Phase 5)* → Inventory & Booking & Notification (`PaymentSuccessEvent`, `PaymentFailedEvent`)
+  - Booking → Notification *(Phase 6)* (`BookingConfirmedEvent`, `BookingCancelledEvent`, `BookingExpiredEvent`)
 
 ---
 
 ## 4. Booking Lifecycle (Seat Selection to Ticket Confirmation)
 
 1. **Browse & Select Show**: User chooses city, event (movie/concert/comedy/theatre/live event), date, and showtime via `event-catalog-service`.
-2. **View Seat Map**: Frontend calls `GET /api/inventory/shows/{showId}/seats` to inspect `AVAILABLE`, `LOCKED`, and `BOOKED` seats.
-3. **Create Booking**: User selects seats and clicks *Proceed to Pay* → `POST /api/bookings`. `booking-service` creates `Booking` (`PENDING_SEAT_LOCK`, `expiresAt = now + 5m`) + `BookingCreatedEvent` in `outbox_events` and returns `201 Created`.
-4. **Acquire 5-Min Seat Lock**: `seat-inventory-service` consumes `BookingCreatedEvent`, runs an atomic Redis Lua script (`SET NX EX 300`) across all requested seats, updates `show_seats` to `LOCKED`, and emits `SeatsReservedEvent`.
-5. **Payment Window Opens**: `booking-service` updates status to `AWAITING_PAYMENT`; `payment-service` records a `payment_expectations` row. Frontend shows the 5-minute countdown timer and payment screen.
-6. **Payment Execution**: User submits payment (`POST /api/payments` with `Idempotency-Key`). `payment-service` executes simulated payment and emits `PaymentSuccessEvent` (or `PaymentFailedEvent`).
-7. **Confirmation & Ticket Delivery**:
+2. **View Seat Map *(Phase 4)***: Frontend calls `GET /api/inventory/shows/{showId}/seats` to inspect `AVAILABLE`, `LOCKED`, and `BOOKED` seats.
+3. **Create Booking & Acquire 5-Min Seat Lock**: User selects seats and submits `POST /api/bookings` (optional `Idempotency-Key`). `booking-service` fetches authoritative show/seat pricing from `event-catalog-service` via HTTP outside DB transactions, enforces the per-user active booking quota (`pg_advisory_xact_lock`, default max `3`), persists `Booking` (`PENDING_SEAT_LOCK`, `expiresAt = now + 5m`), and coordinates Inventory according to `screenly.inventory.reservation-mode`:
+   - **`SYNC_HTTP` (default)**: `booking-service` calls `POST /api/inventory/reservations` outside any DB transaction, transitions `PENDING_SEAT_LOCK` → `AWAITING_PAYMENT`, atomically writes `BookingCreatedEvent` to `outbox_events`, and returns `201 Created`. On `409`/`400`/`404` rejections, it marks `FAILED` without leaving reservation triggers in `outbox_events`; on ambiguous `5xx`/timeouts, it marks `FAILED` and schedules durable `SEAT_RELEASE` compensation.
+   - **`ASYNC_EVENT`**: `booking-service` atomically writes `SeatReservationRequestedEvent` (`screenly.booking.seat-reservation-requested`) and returns `201 Created` (`PENDING_SEAT_LOCK`). When `seat-inventory-service` emits `SeatsReservedEvent`, `BookingSagaConsumer` transitions `PENDING_SEAT_LOCK` → `AWAITING_PAYMENT` (or triggers immediate compensating release if already `CANCELLED`/`EXPIRED`/`FAILED`) and enqueues `BookingCreatedEvent`.
+4. **Payment Window Opens *(Phase 5)***: `booking-service` is in `AWAITING_PAYMENT`; `payment-service` records a `payment_expectations` row from `SeatsReservedEvent`. Frontend shows the 5-minute countdown timer and payment screen.
+5. **Payment Execution *(Phase 5)***: User submits payment (`POST /api/payments` with `Idempotency-Key`). `payment-service` executes simulated payment and emits `PaymentSuccessEvent` (or `PaymentFailedEvent`).
+6. **Confirmation & Ticket Delivery *(Phases 5–6)***:
    - `seat-inventory-service` transitions seats `LOCKED` → `BOOKED` and deletes transient Redis locks.
    - `booking-service` transitions booking `AWAITING_PAYMENT` → `CONFIRMED` and emits `BookingConfirmedEvent`.
    - `notification-service` generates ticket confirmation details + code and emails the user via SMTP.
@@ -115,32 +121,36 @@ Screenly uses an **Event-Driven Choreography Saga** with deterministic state mac
 
 ### Compensation Scenarios
 1. **Seat Conflict**:
-   - `BookingCreated` → Redis/DB detects seat already `LOCKED`/`BOOKED` → emits `SeatsReservationFailedEvent` → `booking-service` transitions `PENDING_SEAT_LOCK` → `FAILED`.
-2. **Payment Failure**:
+   - `SYNC_HTTP`: `409 SEATS_UNAVAILABLE` from `POST /api/inventory/reservations` → `Booking(FAILED)` with zero outbox reservation events.
+   - `ASYNC_EVENT`: `SeatReservationRequestedEvent` → `SeatsReservationFailedEvent` → `Booking(FAILED)`.
+2. **Payment Failure *(Phase 5)***:
    - `PaymentFailedEvent` emitted →
      - `seat-inventory-service` (Compensating Action): resets `show_seats` from `LOCKED` to `AVAILABLE` (matching `bookingId`) and deletes Redis lock keys.
      - `booking-service` (Compensating Action): transitions `AWAITING_PAYMENT` → `CANCELLED` (`PAYMENT_FAILED`).
      - `notification-service`: sends payment failure email.
-3. **5-Minute Timeout Expiration**:
-   - `seat-inventory-service` expiration sweeper releases expired `LOCKED` rows → `AVAILABLE` and emits `SeatsExpiredEvent`.
-   - `booking-service` transitions `AWAITING_PAYMENT` → `EXPIRED` and emits `BookingExpiredEvent`.
+3. **5-Minute Timeout Expiration & Stale-Lock Recovery**:
+   - `booking-service` `BookingExpirationScheduler` claims overdue `PENDING_SEAT_LOCK`/`AWAITING_PAYMENT` rows via `FOR UPDATE SKIP LOCKED`, persists `EXPIRED` + `expiredAt` + `BookingExpiredEvent` + `SEAT_RELEASE` recovery task (`booking_recovery_tasks`), and invokes `POST /api/inventory/reservations/{bookingId}/release` outside transactions with exponential backoff retries (`BookingRecoveryScheduler`).
+   - `BookingStaleLockScheduler` + `BookingReconciliationExecutor` discover aged `PENDING_SEAT_LOCK` bookings via `FOR UPDATE SKIP LOCKED`, inspect outbox and `processed_events` evidence (`booking_id` + `event_type`), query `GET /api/inventory/reservations/{bookingId}` outside DB locks using lease-owned `locked_until` fencing, preserve expected `ASYNC_EVENT` waits (`WAIT_ASYNC`) until expiry, promote lost `RESERVED` replies, and reopen missing `SEAT_RELEASE` compensation for late `SeatsReservedEvent` deliveries.
 4. **User-Initiated Cancellation (Pre-Confirmation)**:
-   - `booking-service` transitions `AWAITING_PAYMENT` → `CANCELLED` and emits `BookingCancelledEvent`.
-   - `seat-inventory-service` releases `LOCKED` seats back to `AVAILABLE` and deletes Redis locks.
+   - `booking-service` transitions `PENDING_SEAT_LOCK` or `AWAITING_PAYMENT` → `CANCELLED`, atomically records `BookingCancelledEvent` and `SEAT_RELEASE` task, and releases Inventory seats outside transactions (including in-flight/late reservation races, while refusing cancellation/release of `CONFIRMED` bookings).
 
 ---
 
 ## 7. Transactional Outbox, Idempotency & Error Handling
 
 ### Transactional Outbox Implementation
-1. Each publishing service owns an `outbox_events` table in its own PostgreSQL database.
+1. Publishing services own an `outbox_events` table in their own PostgreSQL database.
 2. Within a single `@Transactional` service method, the domain entity change (e.g., `INSERT INTO bookings`) and the serialized `EventEnvelope` (`INSERT INTO outbox_events` with `status = 'PENDING'`) commit atomically.
-3. An `@Scheduled` Outbox Relay polls batches (`status = 'PENDING' ORDER BY created_at LIMIT 50 FOR UPDATE SKIP LOCKED`), publishes via `KafkaTemplate.send(topic, aggregateId, payload)`, and updates `status = 'PUBLISHED'` (`published_at = NOW()`).
-4. Ordering per aggregate is preserved by using `aggregateId` (e.g., `bookingId` or `showId`) as the Kafka partition key.
+3. `event-catalog-service` (`CatalogOutboxRelay`) polls `LIMIT 50` every `2000ms` (`maxRetries = 5`).
+4. `booking-service` (`BookingOutboxRelay`) separates DB locks from Kafka I/O across short transactions:
+   - **TX1**: Fails/requeues expired `PROCESSING` leases (`locked_until < now`), claims up to `25` `PENDING` rows via `FOR UPDATE SKIP LOCKED`, and commits `PROCESSING` with `lease-duration-ms = 90000`.
+   - **Outside TX**: Sends each claimed event via `KafkaTemplate.send(topic, aggregateId, payload)` with `send-timeout-ms = 3000`.
+   - **TX2**: Conditionally marks `PUBLISHED`, requeues `PENDING`, or marks `FAILED` (`max-retries = 5`, metric `screenly.booking.outbox.failed`).
+5. Ordering per aggregate is preserved by using `aggregateId` (e.g., `bookingId` or `showId`) as the Kafka partition key.
 
 ### Idempotent Consumers, Retries & Dead Letter Topics
-- **Idempotency**: Every consumer checks `processed_events` (`event_id` PK) before processing and inserts `(event_id, event_type, processed_at)` inside the same `@Transactional` boundary as its domain update. Duplicate deliveries are safely skipped.
-- **Retries & DLT**: Spring Kafka `DefaultErrorHandler` with `ExponentialBackOff` (3 retries: 1s → 3s → 9s) and `DeadLetterPublishingRecoverer` sends permanently failing records to `<topic>.DLT` without blocking healthy partitions. Non-retryable deserialization/validation errors skip retries and route straight to `.DLT`.
+- **Idempotency**: `BookingSagaConsumer` atomically records `eventId` via PostgreSQL `INSERT INTO processed_events (event_id, event_type, booking_id, processed_at) ... ON CONFLICT (event_id) DO NOTHING` inside the same `@Transactional` boundary as its domain update. Duplicate deliveries are skipped without triggering DLT routing.
+- **Retries & DLT**: `booking-service` `KafkaConsumerConfig` uses Spring Kafka `DefaultErrorHandler` with `ExponentialBackOff` (`1000ms` initial, `2.0x` multiplier, `4000ms` max interval, `7000ms` max elapsed) and `DeadLetterPublishingRecoverer` sending permanently failing records to `<topic>.DLT` (falling back to partition `-1` when partition counts differ). Non-retryable `JsonProcessingException` and `IllegalArgumentException` skip retries and route straight to `.DLT`.
 
 ---
 
@@ -148,8 +158,12 @@ Screenly uses an **Event-Driven Choreography Saga** with deterministic state mac
 
 1. **Registration (`POST /api/auth/register`)**: `user-service` validates input, hashes password with `BCryptPasswordEncoder`, assigns default role `USER`, and persists to `screenly_users`.
 2. **Login (`POST /api/auth/login`)**: `user-service` verifies BCrypt hash and signs a **JWT** (HMAC-SHA256 via `jjwt`) containing claims: `sub` (email), `userId` (UUID), `role` (`USER` or `ADMIN`), `iat`, `exp`.
-3. **Gateway Verification**:
+3. **Gateway Verification & Internal Identity Trust Boundary**:
    - Protected requests carry `Authorization: Bearer <token>`.
-   - `api-gateway` strips any untrusted client-supplied `X-User-*` headers, validates the JWT signature and expiration, and injects verified `X-User-Id`, `X-User-Email`, `X-User-Role`, and `X-Correlation-Id` headers when forwarding to downstream services.
+   - `api-gateway` validates raw request paths before classification (rejecting dot segments, encoded traversal/separators, backslashes, double slashes, and matrix parameters with HTTP `400`), strips any untrusted client-supplied `X-User-Id`, `X-User-Email`, `X-User-Role`, and `X-Internal-Auth` headers on all incoming requests.
+   - `api-gateway` validates/sanitizes `X-Correlation-Id` (`^[A-Za-z0-9_-]{1,128}$`), validates the JWT signature and expiration, validates UUID/`role`/`email`, and blocks external requests to non-public `/api/inventory/**` routes (`403 FORBIDDEN`).
+   - Before forwarding to downstream services, `api-gateway` injects verified `X-User-Id`, `X-User-Email`, `X-User-Role`, and signs a short-lived HMAC-SHA256 `X-Internal-Auth` assertion binding `(userId, normalizedRole, email, issuedAtEpochSec, httpMethod, requestPath)` using `SCREENLY_INTERNAL_AUTH_SECRET`.
 4. **Downstream Enforcement**:
-   - Downstream services reconstruct `SecurityContext` from verified headers (or validate JWT directly for defense-in-depth) and enforce method-level RBAC with `@PreAuthorize("hasRole('ADMIN')")` on `/api/admin/**` endpoints and ownership checks (`booking.userId == currentUserId`) on user resources.
+   - `booking-service` (`GatewayHeaderAuthFilter`) verifies `X-Internal-Auth` (constant-time HMAC verification, `60s` max age & `15s` clock-skew bounds, method/path binding, UUID/`role`/`email` validation, and equality with forwarded `X-User-*` headers) before populating `SecurityContext`. Direct requests without a valid Gateway-signed assertion are rejected with HTTP `401`.
+   - `user-service` (`8081`) and `event-catalog-service` (`8082`) currently enforce RBAC from JWT / Gateway headers and rely on private network isolation behind `api-gateway` (enforcing `X-Internal-Auth` there too is a recommended Phase 4+ hardening step).
+   - Services enforce method-level RBAC with `@PreAuthorize("hasRole('ADMIN')")` on `/api/admin/**` endpoints and ownership checks (`booking.userId == currentUserId` or `ADMIN`) on booking resources.

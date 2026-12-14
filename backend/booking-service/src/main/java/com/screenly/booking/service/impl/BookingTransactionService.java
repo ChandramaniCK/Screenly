@@ -1,0 +1,1238 @@
+package com.screenly.booking.service.impl;
+
+import com.screenly.booking.client.CatalogShowDto;
+import com.screenly.booking.entity.Booking;
+import com.screenly.booking.entity.BookingRecoveryTask;
+import com.screenly.booking.entity.BookingSeat;
+import com.screenly.booking.entity.BookingStatus;
+import com.screenly.booking.entity.OutboxEvent;
+import com.screenly.booking.entity.OutboxStatus;
+import com.screenly.booking.entity.ProcessedEvent;
+import com.screenly.booking.entity.RecoveryTaskStatus;
+import com.screenly.booking.entity.RecoveryTaskType;
+import com.screenly.booking.entity.ReservationMode;
+import com.screenly.booking.event.BookingOutboxWriter;
+import com.screenly.booking.event.KafkaTopicConfig;
+import com.screenly.booking.event.SeatReservationRequestedEvent;
+import com.screenly.booking.mapper.BookingMapper;
+import com.screenly.booking.repository.BookingRecoveryTaskRepository;
+import com.screenly.booking.repository.BookingRepository;
+import com.screenly.booking.repository.OutboxEventRepository;
+import com.screenly.booking.repository.ProcessedEventRepository;
+import com.screenly.common.event.KafkaTopics;
+import com.screenly.common.event.payload.BookingCancelledEvent;
+import com.screenly.common.event.payload.BookingCreatedEvent;
+import com.screenly.common.event.payload.BookingExpiredEvent;
+import com.screenly.common.exception.ConflictException;
+import com.screenly.common.exception.ForbiddenException;
+import com.screenly.common.exception.ResourceNotFoundException;
+import com.screenly.common.exception.TooManyRequestsException;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import javax.sql.DataSource;
+import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.UUID;
+
+/**
+ * Encapsulates short database transactions for booking state changes, atomic outbox writes,
+ * and durable recovery task tracking, ensuring database locks are never held across HTTP calls.
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class BookingTransactionService {
+
+    private static final int MAX_ERROR_LENGTH = 500;
+
+    private final BookingRepository bookingRepository;
+    private final BookingRecoveryTaskRepository recoveryTaskRepository;
+    private final OutboxEventRepository outboxEventRepository;
+    private final ProcessedEventRepository processedEventRepository;
+    private final BookingOutboxWriter outboxWriter;
+    private final BookingMapper bookingMapper;
+    private final ObjectProvider<DataSource> dataSourceProvider;
+
+    private volatile Boolean postgresDatabase;
+
+    @Value("${screenly.booking.recovery.max-retries:6}")
+    private int defaultRecoveryMaxRetries = 6;
+
+    @Value("${screenly.booking.max-active-per-user:3}")
+    private int maxActivePerUser = 3;
+
+    @PersistenceContext
+    private EntityManager entityManager;
+
+    public static class LeaseLostException extends RuntimeException {
+        public LeaseLostException(String message) {
+            super(message);
+        }
+    }
+
+    public enum ReconciliationAction {
+        PROMOTE_AWAITING_PAYMENT,
+        MARK_EXPIRED,
+        MARK_FAILED,
+        WAIT_ASYNC,
+        RETRY_BACKOFF,
+        PERMANENT_ANOMALY,
+        COMPLETE_ONLY
+    }
+
+    public record CancelResult(BookingResponseWrapper response, boolean transitioned) {
+        public record BookingResponseWrapper(com.screenly.booking.dto.response.BookingResponse dto) {
+        }
+    }
+
+    public record AwaitingPaymentResult(
+            com.screenly.booking.dto.response.BookingResponse response,
+            boolean transitioned,
+            BookingStatus currentStatus,
+            boolean compensationScheduled
+    ) {
+        public AwaitingPaymentResult(
+                com.screenly.booking.dto.response.BookingResponse response,
+                boolean transitioned,
+                BookingStatus currentStatus
+        ) {
+            this(response, transitioned, currentStatus, false);
+        }
+    }
+
+    public record ClaimedReconciliationTask(
+            UUID taskId,
+            UUID bookingId,
+            String idempotencyKey,
+            ReservationMode reservationMode,
+            BookingStatus snapshotStatus,
+            Instant bookingCreatedAt,
+            Instant bookingExpiresAt,
+            boolean outboxPresent,
+            OutboxStatus outboxStatus,
+            int outboxRetryCount,
+            Instant outboxPublishedAt,
+            List<String> processedEventTypes,
+            int retryCount,
+            int maxRetries,
+            Instant lockedUntil
+    ) {
+        public boolean hasProcessedEvent(String eventType) {
+            return processedEventTypes != null && processedEventTypes.contains(eventType);
+        }
+
+        public boolean hasSeatsReservedReply() {
+            return hasProcessedEvent("SeatsReservedEvent");
+        }
+
+        public boolean hasSeatsReservationFailedReply() {
+            return hasProcessedEvent("SeatsReservationFailedEvent");
+        }
+
+        public boolean hasSeatsExpiredReply() {
+            return hasProcessedEvent("SeatsExpiredEvent");
+        }
+
+        public int processedReplyCount() {
+            return processedEventTypes != null ? processedEventTypes.size() : 0;
+        }
+    }
+
+    public record ReconciliationClaimBatch(
+            List<ClaimedReconciliationTask> tasks,
+            int expiredLeaseFailures,
+            int expiredLeaseRequeued,
+            List<UUID> releaseTriggeredBookingIds
+    ) {
+        public ReconciliationClaimBatch(
+                List<ClaimedReconciliationTask> tasks,
+                int expiredLeaseFailures,
+                int expiredLeaseRequeued
+        ) {
+            this(tasks, expiredLeaseFailures, expiredLeaseRequeued, List.of());
+        }
+    }
+
+    public record ReconciliationTxResult(
+            String outcomeTag,
+            RecoveryTaskStatus taskStatus,
+            boolean triggerImmediateRelease,
+            Instant nextAttemptAt
+    ) {
+    }
+
+    public record ClaimedRecoveryTask(
+            UUID id,
+            UUID bookingId,
+            RecoveryTaskType taskType,
+            String idempotencyKey,
+            String reason,
+            int retryCount,
+            int maxRetries,
+            Instant lockedUntil
+    ) {
+    }
+
+    public record RecoveryClaimBatch(
+            List<ClaimedRecoveryTask> tasks,
+            int expiredLeaseFailures,
+            int expiredLeaseRequeued
+    ) {
+    }
+
+    public record RecoveryAttemptOutcome(
+            boolean updated,
+            RecoveryTaskStatus nextStatus,
+            int retryCount,
+            Instant nextAttemptAt
+    ) {
+    }
+
+    @Transactional
+    public com.screenly.booking.dto.response.BookingResponse createPendingBooking(
+            String bookingReference,
+            UUID userId,
+            String userEmail,
+            String idempotencyKey,
+            String requestHash,
+            CatalogShowDto show,
+            List<BookingSeat> seats,
+            BigDecimal totalAmount,
+            Instant expiresAt,
+            boolean emitReservationRequestEvent,
+            String correlationId
+    ) {
+        acquireUserQuotaLock(userId);
+
+        if (idempotencyKey != null
+                && bookingRepository.findWithSeatsByUserIdAndIdempotencyKey(userId, idempotencyKey).isPresent()) {
+            throw new DataIntegrityViolationException("Booking already exists for user and idempotency key");
+        }
+
+        int limit = Math.max(maxActivePerUser, 1);
+        long activeCount = bookingRepository.countByUserIdAndStatusIn(
+                userId,
+                List.of(BookingStatus.PENDING_SEAT_LOCK, BookingStatus.AWAITING_PAYMENT)
+        );
+        if (activeCount >= limit) {
+            throw new TooManyRequestsException(
+                    "ACTIVE_BOOKING_LIMIT_EXCEEDED",
+                    "Maximum active booking limit (" + limit + ") reached"
+            );
+        }
+
+        Booking booking = Booking.builder()
+                .bookingReference(bookingReference)
+                .idempotencyKey(idempotencyKey)
+                .requestHash(requestHash)
+                .userId(userId)
+                .userEmail(userEmail)
+                .showId(show.id())
+                .eventId(show.eventId())
+                .eventTitle(show.eventTitle())
+                .venueName(show.venueName())
+                .screenName(show.screenName())
+                .showStartTime(show.startTime())
+                .totalAmount(totalAmount)
+                .currency("INR")
+                .status(BookingStatus.PENDING_SEAT_LOCK)
+                .reservationMode(emitReservationRequestEvent ? ReservationMode.ASYNC_EVENT : ReservationMode.SYNC_HTTP)
+                .expiresAt(expiresAt)
+                .build();
+
+        for (BookingSeat seat : seats) {
+            booking.addSeat(seat);
+        }
+
+        Booking saved = bookingRepository.saveAndFlush(booking);
+
+        if (emitReservationRequestEvent) {
+            List<String> seatNumbers = saved.getSeats().stream().map(BookingSeat::getSeatNumber).toList();
+            SeatReservationRequestedEvent reservationRequestedEvent = new SeatReservationRequestedEvent(
+                    saved.getId(),
+                    saved.getBookingReference(),
+                    saved.getUserId(),
+                    saved.getUserEmail(),
+                    saved.getShowId(),
+                    seatNumbers,
+                    saved.getTotalAmount(),
+                    saved.getCurrency(),
+                    saved.getExpiresAt()
+            );
+
+            outboxWriter.enqueue(
+                    "Booking",
+                    saved.getId().toString(),
+                    "SeatReservationRequestedEvent",
+                    KafkaTopicConfig.SEAT_RESERVATION_REQUESTED_TOPIC,
+                    correlationId,
+                    reservationRequestedEvent
+            );
+        }
+
+        return bookingMapper.toBookingResponse(saved);
+    }
+
+    @Transactional
+    public AwaitingPaymentResult markAwaitingPayment(
+            UUID bookingId,
+            Instant lockExpiresAt,
+            String correlationId
+    ) {
+        Booking booking = bookingRepository.findWithSeatsById(bookingId)
+                .orElseThrow(() -> new ResourceNotFoundException("Booking not found: " + bookingId));
+
+        Instant now = currentMillis();
+        if (booking.getStatus() == BookingStatus.AWAITING_PAYMENT) {
+            return new AwaitingPaymentResult(
+                    bookingMapper.toBookingResponse(booking),
+                    false,
+                    BookingStatus.AWAITING_PAYMENT,
+                    false
+            );
+        }
+        if (booking.getStatus() == BookingStatus.CONFIRMED) {
+            log.info("Ignoring transition to AWAITING_PAYMENT for already CONFIRMED booking {}", bookingId);
+            return new AwaitingPaymentResult(
+                    bookingMapper.toBookingResponse(booking),
+                    false,
+                    BookingStatus.CONFIRMED,
+                    false
+            );
+        }
+        if (booking.getStatus() != BookingStatus.PENDING_SEAT_LOCK) {
+            log.info("Late reservation success arrived for booking {} in state {}; scheduling compensating release",
+                    bookingId, booking.getStatus());
+            enqueueOrReopenSeatRelease(
+                    bookingId,
+                    "Compensating release after late reservation while booking was " + booking.getStatus(),
+                    now
+            );
+            return new AwaitingPaymentResult(
+                    bookingMapper.toBookingResponse(booking),
+                    false,
+                    booking.getStatus(),
+                    true
+            );
+        }
+
+        boolean originalExpired = !booking.getExpiresAt().isAfter(now);
+        boolean lockExpired = lockExpiresAt != null && !lockExpiresAt.isAfter(now);
+        if (originalExpired || lockExpired) {
+            log.info("Booking {} expiry already elapsed before promoting to AWAITING_PAYMENT; expiring with seat release",
+                    bookingId);
+            expireBookingEntity(booking, correlationId, now);
+            return new AwaitingPaymentResult(
+                    bookingMapper.toBookingResponse(booking),
+                    false,
+                    BookingStatus.EXPIRED,
+                    true
+            );
+        }
+
+        Instant effectiveExpiry = (lockExpiresAt != null && lockExpiresAt.isBefore(booking.getExpiresAt()))
+                ? lockExpiresAt
+                : booking.getExpiresAt();
+        booking.setStatus(BookingStatus.AWAITING_PAYMENT);
+        booking.setExpiresAt(effectiveExpiry);
+        Booking saved = bookingRepository.save(booking);
+
+        List<String> seatNumbers = saved.getSeats().stream().map(BookingSeat::getSeatNumber).toList();
+        BookingCreatedEvent createdEvent = new BookingCreatedEvent(
+                saved.getId(),
+                saved.getBookingReference(),
+                saved.getUserId(),
+                saved.getUserEmail(),
+                saved.getShowId(),
+                seatNumbers,
+                saved.getTotalAmount(),
+                saved.getCurrency(),
+                saved.getExpiresAt()
+        );
+        outboxWriter.enqueue(
+                "Booking",
+                saved.getId().toString(),
+                "BookingCreatedEvent",
+                KafkaTopics.BOOKING_CREATED,
+                correlationId,
+                createdEvent
+        );
+
+        return new AwaitingPaymentResult(
+                bookingMapper.toBookingResponse(saved),
+                true,
+                BookingStatus.AWAITING_PAYMENT,
+                false
+        );
+    }
+
+    @Transactional
+    public void markReservationFailed(
+            UUID bookingId,
+            String reason,
+            boolean emitCancellationEvent,
+            String correlationId
+    ) {
+        Booking booking = bookingRepository.findWithSeatsById(bookingId).orElse(null);
+        if (booking == null) {
+            log.warn("Cannot mark missing booking {} as FAILED", bookingId);
+            return;
+        }
+
+        if (booking.getStatus() != BookingStatus.PENDING_SEAT_LOCK
+                && booking.getStatus() != BookingStatus.AWAITING_PAYMENT) {
+            log.info("Ignoring FAILED transition for booking {} already in state {}", bookingId, booking.getStatus());
+            return;
+        }
+
+        booking.setStatus(BookingStatus.FAILED);
+        booking.setFailureReason(truncateReason(reason));
+        Booking saved = bookingRepository.save(booking);
+
+        if (emitCancellationEvent) {
+            enqueueCancellationEvent(saved, reason, correlationId);
+            enqueueOrReopenSeatRelease(saved.getId(), reason, currentMillis());
+        }
+    }
+
+    @Transactional
+    public CancelResult cancelBooking(
+            UUID bookingId,
+            UUID actorUserId,
+            boolean isAdmin,
+            String reason,
+            String correlationId
+    ) {
+        Booking booking = bookingRepository.findWithSeatsById(bookingId)
+                .orElseThrow(() -> new ResourceNotFoundException("Booking not found: " + bookingId));
+
+        if (!isAdmin && !booking.getUserId().equals(actorUserId)) {
+            throw new ForbiddenException("You do not have permission to cancel this booking");
+        }
+
+        if (booking.getStatus() == BookingStatus.CANCELLED) {
+            return new CancelResult(
+                    new CancelResult.BookingResponseWrapper(bookingMapper.toBookingResponse(booking)),
+                    false
+            );
+        }
+        if (booking.getStatus() == BookingStatus.CONFIRMED) {
+            throw new ConflictException(
+                    "BOOKING_ALREADY_CONFIRMED",
+                    "Confirmed bookings cannot be cancelled without a refund compensation workflow"
+            );
+        }
+        if (booking.getStatus() == BookingStatus.FAILED || booking.getStatus() == BookingStatus.EXPIRED) {
+            throw new ConflictException(
+                    "INVALID_BOOKING_STATE",
+                    "Cannot cancel a booking in status: " + booking.getStatus()
+            );
+        }
+
+        Instant now = currentMillis();
+        String effectiveReason = (reason != null && !reason.isBlank()) ? reason.trim() : "Cancelled by user";
+        booking.setStatus(BookingStatus.CANCELLED);
+        booking.setCancelledAt(now);
+        booking.setFailureReason(truncateReason(effectiveReason));
+
+        Booking saved = bookingRepository.save(booking);
+        enqueueCancellationEvent(saved, effectiveReason, correlationId);
+        enqueueOrReopenSeatRelease(saved.getId(), effectiveReason, now);
+
+        return new CancelResult(
+                new CancelResult.BookingResponseWrapper(bookingMapper.toBookingResponse(saved)),
+                true
+        );
+    }
+
+    /**
+     * Reopens or creates a durable SEAT_RELEASE task when a late reservation completed
+     * after the booking had already been cancelled or expired.
+     */
+    @Transactional
+    public void scheduleCompensatingRelease(UUID bookingId, String reason) {
+        Booking booking = bookingRepository.findById(bookingId).orElse(null);
+        if (booking == null) {
+            log.warn("Skipping compensating release for missing booking {}", bookingId);
+            return;
+        }
+        if (booking.getStatus() == BookingStatus.CONFIRMED) {
+            log.warn("Refusing to schedule SEAT_RELEASE for CONFIRMED booking {}", bookingId);
+            return;
+        }
+        if (booking.getStatus() != BookingStatus.CANCELLED
+                && booking.getStatus() != BookingStatus.EXPIRED
+                && booking.getStatus() != BookingStatus.FAILED) {
+            log.info("Skipping compensating release for booking {} in status {}", bookingId, booking.getStatus());
+            return;
+        }
+        enqueueOrReopenSeatRelease(bookingId, reason, currentMillis());
+    }
+
+    @Transactional
+    public boolean expireIfEligible(UUID bookingId, String correlationId) {
+        Booking booking = bookingRepository.findWithSeatsById(bookingId).orElse(null);
+        if (booking == null) {
+            return false;
+        }
+        return expireBookingEntity(booking, correlationId, currentMillis());
+    }
+
+    /**
+     * Claims a bounded batch of overdue bookings using FOR UPDATE SKIP LOCKED and atomically
+     * persists EXPIRED status, expiredAt, BookingExpiredEvent outbox, and SEAT_RELEASE recovery tasks.
+     */
+    @Transactional
+    public List<UUID> expireOverdueBatch(int batchSize) {
+        Instant now = currentMillis();
+        List<Booking> claimed = bookingRepository.claimOverdueBookings(now, Math.max(batchSize, 1));
+        List<UUID> expiredIds = new ArrayList<>(claimed.size());
+        for (Booking booking : claimed) {
+            if (expireBookingEntity(booking, booking.getId().toString(), now)) {
+                expiredIds.add(booking.getId());
+            }
+        }
+        return expiredIds;
+    }
+
+    @Transactional
+    public Optional<ClaimedRecoveryTask> claimSingleSeatReleaseTask(UUID bookingId, long leaseDurationMs) {
+        Booking booking = bookingRepository.findById(bookingId).orElse(null);
+        BookingRecoveryTask task = recoveryTaskRepository
+                .findByBookingIdAndTaskType(bookingId, RecoveryTaskType.SEAT_RELEASE)
+                .orElse(null);
+        if (task == null) {
+            return Optional.empty();
+        }
+
+        Instant now = currentMillis();
+        if (booking == null || booking.getStatus() == BookingStatus.CONFIRMED) {
+            if (task.getStatus() != RecoveryTaskStatus.SUCCEEDED) {
+                task.setStatus(RecoveryTaskStatus.SUCCEEDED);
+                task.setLockedUntil(null);
+                task.setLastAttemptAt(now);
+                task.setLastError("Skipped release: booking is CONFIRMED");
+                recoveryTaskRepository.saveAndFlush(task);
+            }
+            return Optional.empty();
+        }
+
+        if (task.getStatus() != RecoveryTaskStatus.PENDING) {
+            return Optional.empty();
+        }
+
+        Instant leaseUntil = now.plusMillis(leaseDurationMs);
+        task.setStatus(RecoveryTaskStatus.PROCESSING);
+        task.setLockedUntil(leaseUntil);
+        BookingRecoveryTask saved = recoveryTaskRepository.saveAndFlush(task);
+        return Optional.of(toClaimedTask(saved, leaseUntil));
+    }
+
+    @Transactional
+    public RecoveryClaimBatch claimDueRecoveryTasks(int batchSize, long leaseDurationMs) {
+        Instant now = currentMillis();
+        int expiredFailed = recoveryTaskRepository.failExpiredLeasesAtMaxRetries(RecoveryTaskType.SEAT_RELEASE, now);
+        int requeued = recoveryTaskRepository.requeueExpiredLeases(RecoveryTaskType.SEAT_RELEASE, now);
+
+        List<BookingRecoveryTask> due = recoveryTaskRepository.claimDuePendingBatch(
+                RecoveryTaskType.SEAT_RELEASE.name(),
+                now,
+                Math.max(batchSize, 1)
+        );
+        if (due.isEmpty()) {
+            return new RecoveryClaimBatch(List.of(), expiredFailed, requeued);
+        }
+
+        Instant leaseUntil = now.plusMillis(leaseDurationMs);
+        List<ClaimedRecoveryTask> claimed = new ArrayList<>(due.size());
+        for (BookingRecoveryTask task : due) {
+            Booking booking = bookingRepository.findById(task.getBookingId()).orElse(null);
+            if (booking == null || booking.getStatus() == BookingStatus.CONFIRMED) {
+                task.setStatus(RecoveryTaskStatus.SUCCEEDED);
+                task.setLockedUntil(null);
+                task.setLastAttemptAt(now);
+                task.setLastError("Skipped release: booking is CONFIRMED");
+                recoveryTaskRepository.saveAndFlush(task);
+                continue;
+            }
+            task.setStatus(RecoveryTaskStatus.PROCESSING);
+            task.setLockedUntil(leaseUntil);
+            BookingRecoveryTask saved = recoveryTaskRepository.saveAndFlush(task);
+            claimed.add(toClaimedTask(saved, leaseUntil));
+        }
+        return new RecoveryClaimBatch(claimed, expiredFailed, requeued);
+    }
+
+    /**
+     * Discovers stale PENDING_SEAT_LOCK bookings using SKIP LOCKED and idempotently inserts
+     * durable STALE_LOCK_RECONCILE tasks under uk_recovery_booking_task.
+     */
+    @Transactional
+    public int discoverStalePendingLockBookings(long staleThresholdMs, int discoveryBatchSize, int maxRetries) {
+        Instant now = currentMillis();
+        Instant staleBefore = now.minusMillis(Math.max(staleThresholdMs, 0L));
+        List<Booking> staleBookings = bookingRepository.claimStalePendingLockBookings(
+                staleBefore,
+                Math.max(discoveryBatchSize, 1)
+        );
+        int effectiveMaxRetries = Math.max(maxRetries, 1);
+        boolean usePostgresOnConflict = isPostgresDatabase();
+        int inserted = 0;
+        for (Booking booking : staleBookings) {
+            if (usePostgresOnConflict) {
+                inserted += recoveryTaskRepository.insertTaskIfAbsent(
+                        UUID.randomUUID(),
+                        booking.getId(),
+                        RecoveryTaskType.STALE_LOCK_RECONCILE.name(),
+                        "reconcile-" + booking.getId(),
+                        "Booking remained in PENDING_SEAT_LOCK beyond stale threshold",
+                        RecoveryTaskStatus.PENDING.name(),
+                        effectiveMaxRetries,
+                        now
+                );
+            } else if (recoveryTaskRepository
+                    .findByBookingIdAndTaskType(booking.getId(), RecoveryTaskType.STALE_LOCK_RECONCILE)
+                    .isEmpty()) {
+                recoveryTaskRepository.saveAndFlush(BookingRecoveryTask.builder()
+                        .bookingId(booking.getId())
+                        .taskType(RecoveryTaskType.STALE_LOCK_RECONCILE)
+                        .idempotencyKey("reconcile-" + booking.getId())
+                        .reason("Booking remained in PENDING_SEAT_LOCK beyond stale threshold")
+                        .status(RecoveryTaskStatus.PENDING)
+                        .maxRetries(effectiveMaxRetries)
+                        .nextAttemptAt(now)
+                        .build());
+                inserted++;
+            }
+        }
+        return inserted;
+    }
+
+    private void acquireUserQuotaLock(UUID userId) {
+        if (!isPostgresDatabase() || entityManager == null) {
+            return;
+        }
+        long lockKey = userId.getMostSignificantBits() ^ userId.getLeastSignificantBits();
+        entityManager.createNativeQuery("SELECT 1 FROM (SELECT pg_advisory_xact_lock(:lockKey)) AS q")
+                .setParameter("lockKey", lockKey)
+                .getSingleResult();
+    }
+
+    private boolean isPostgresDatabase() {
+        Boolean cached = postgresDatabase;
+        if (cached != null) {
+            return cached;
+        }
+        boolean isPg = false;
+        DataSource dataSource = dataSourceProvider != null ? dataSourceProvider.getIfAvailable() : null;
+        if (dataSource != null) {
+            try (Connection connection = dataSource.getConnection()) {
+                String productName = connection.getMetaData().getDatabaseProductName();
+                isPg = productName != null && productName.toLowerCase(Locale.ROOT).contains("postgres");
+            } catch (SQLException ex) {
+                log.debug("Could not inspect database product metadata: {}", ex.getMessage());
+            }
+        }
+        postgresDatabase = isPg;
+        return isPg;
+    }
+
+    /**
+     * TX1: Recovers expired STALE_LOCK_RECONCILE leases and claims due reconciliation tasks with SKIP LOCKED,
+     * loading booking, outbox, and processed-event evidence before leasing.
+     */
+    @Transactional
+    public ReconciliationClaimBatch claimDueReconciliationTasks(int batchSize, long leaseDurationMs) {
+        Instant now = currentMillis();
+        int expiredFailed = recoveryTaskRepository.failExpiredLeasesAtMaxRetries(
+                RecoveryTaskType.STALE_LOCK_RECONCILE,
+                now
+        );
+        int requeued = recoveryTaskRepository.requeueExpiredLeases(RecoveryTaskType.STALE_LOCK_RECONCILE, now);
+
+        List<BookingRecoveryTask> due = recoveryTaskRepository.claimDuePendingBatch(
+                RecoveryTaskType.STALE_LOCK_RECONCILE.name(),
+                now,
+                Math.max(batchSize, 1)
+        );
+        if (due.isEmpty()) {
+            return new ReconciliationClaimBatch(List.of(), expiredFailed, requeued, List.of());
+        }
+
+        Instant leaseUntil = now.plusMillis(leaseDurationMs);
+        List<ClaimedReconciliationTask> claimed = new ArrayList<>(due.size());
+        List<UUID> releaseTriggeredBookingIds = new ArrayList<>();
+        for (BookingRecoveryTask task : due) {
+            Booking booking = bookingRepository.findById(task.getBookingId()).orElse(null);
+            if (booking == null || booking.getStatus() != BookingStatus.PENDING_SEAT_LOCK) {
+                if (booking != null && ensureTerminalCompensationIfSeatsReserved(booking, now)) {
+                    releaseTriggeredBookingIds.add(booking.getId());
+                }
+                task.setStatus(RecoveryTaskStatus.SUCCEEDED);
+                task.setLockedUntil(null);
+                task.setLastAttemptAt(now);
+                task.setLastError(null);
+                recoveryTaskRepository.saveAndFlush(task);
+                continue;
+            }
+
+            boolean outboxPresent = false;
+            OutboxStatus outboxStatus = null;
+            int outboxRetryCount = 0;
+            Instant outboxPublishedAt = null;
+
+            if (booking.getReservationMode() == ReservationMode.ASYNC_EVENT) {
+                Optional<OutboxEvent> outboxOpt = outboxEventRepository
+                        .findTopByAggregateTypeAndAggregateIdAndEventTypeOrderByCreatedAtDesc(
+                                "Booking",
+                                booking.getId().toString(),
+                                "SeatReservationRequestedEvent"
+                        );
+                if (outboxOpt.isPresent()) {
+                    OutboxEvent outbox = outboxOpt.get();
+                    outboxPresent = true;
+                    outboxStatus = outbox.getStatus();
+                    outboxRetryCount = outbox.getRetryCount();
+                    outboxPublishedAt = outbox.getPublishedAt();
+                }
+            }
+            List<String> processedEventTypes = processedEventRepository
+                    .findByBookingIdOrderByProcessedAtAsc(booking.getId())
+                    .stream()
+                    .map(ProcessedEvent::getEventType)
+                    .distinct()
+                    .toList();
+
+            task.setStatus(RecoveryTaskStatus.PROCESSING);
+            task.setLockedUntil(leaseUntil);
+            BookingRecoveryTask saved = recoveryTaskRepository.saveAndFlush(task);
+
+            claimed.add(new ClaimedReconciliationTask(
+                    saved.getId(),
+                    booking.getId(),
+                    saved.getIdempotencyKey(),
+                    booking.getReservationMode(),
+                    booking.getStatus(),
+                    booking.getCreatedAt(),
+                    booking.getExpiresAt(),
+                    outboxPresent,
+                    outboxStatus,
+                    outboxRetryCount,
+                    outboxPublishedAt,
+                    processedEventTypes,
+                    saved.getRetryCount(),
+                    saved.getMaxRetries(),
+                    leaseUntil
+            ));
+        }
+        return new ReconciliationClaimBatch(claimed, expiredFailed, requeued, List.copyOf(releaseTriggeredBookingIds));
+    }
+
+    /**
+     * TX2: Enforces lease ownership FIRST via conditional task update (rolling back immediately if 0 rows match),
+     * re-reads the current Booking state, and atomically applies booking/outbox/compensation changes.
+     */
+    @Transactional
+    public ReconciliationTxResult applyReconciliationOutcome(
+            ClaimedReconciliationTask task,
+            ReconciliationAction action,
+            Instant lockExpiresAt,
+            String reasonOrError,
+            String outcomeTag,
+            long initialBackoffMs,
+            long maxBackoffMs
+    ) {
+        Instant now = currentMillis();
+        int nextAttemptCount = task.retryCount() + 1;
+        boolean exhausted = nextAttemptCount >= task.maxRetries();
+        RecoveryTaskStatus plannedRetryStatus = exhausted ? RecoveryTaskStatus.FAILED : RecoveryTaskStatus.PENDING;
+        Instant plannedNextAttemptAt = exhausted
+                ? now
+                : now.plusMillis(computeExponentialBackoffMs(nextAttemptCount - 1, initialBackoffMs, maxBackoffMs));
+
+        int updated;
+        RecoveryTaskStatus appliedTaskStatus;
+        if (action == ReconciliationAction.WAIT_ASYNC) {
+            plannedNextAttemptAt = computeWaitNextAttemptAt(
+                    task.bookingCreatedAt(),
+                    task.bookingExpiresAt(),
+                    now,
+                    initialBackoffMs,
+                    maxBackoffMs
+            );
+            updated = recoveryTaskRepository.markAttemptFailedIfProcessingOwned(
+                    task.taskId(),
+                    task.lockedUntil(),
+                    RecoveryTaskStatus.PENDING,
+                    task.retryCount(),
+                    plannedNextAttemptAt,
+                    now,
+                    truncateError(reasonOrError)
+            );
+            appliedTaskStatus = RecoveryTaskStatus.PENDING;
+        } else if (action == ReconciliationAction.RETRY_BACKOFF) {
+            updated = recoveryTaskRepository.markAttemptFailedIfProcessingOwned(
+                    task.taskId(),
+                    task.lockedUntil(),
+                    plannedRetryStatus,
+                    nextAttemptCount,
+                    plannedNextAttemptAt,
+                    now,
+                    truncateError(reasonOrError)
+            );
+            appliedTaskStatus = plannedRetryStatus;
+        } else if (action == ReconciliationAction.PERMANENT_ANOMALY) {
+            updated = recoveryTaskRepository.markAttemptFailedIfProcessingOwned(
+                    task.taskId(),
+                    task.lockedUntil(),
+                    RecoveryTaskStatus.FAILED,
+                    nextAttemptCount,
+                    now,
+                    now,
+                    truncateError(reasonOrError)
+            );
+            appliedTaskStatus = RecoveryTaskStatus.FAILED;
+        } else {
+            updated = recoveryTaskRepository.markSucceededIfProcessingOwned(
+                    task.taskId(),
+                    task.lockedUntil(),
+                    now
+            );
+            appliedTaskStatus = RecoveryTaskStatus.SUCCEEDED;
+        }
+
+        if (updated == 0) {
+            throw new LeaseLostException("Lost lease ownership on STALE_LOCK_RECONCILE task " + task.taskId());
+        }
+
+        Booking booking = bookingRepository.findWithSeatsById(task.bookingId()).orElse(null);
+        if (booking == null) {
+            return new ReconciliationTxResult(outcomeTag, appliedTaskStatus, false, plannedNextAttemptAt);
+        }
+
+        if (booking.getStatus() == BookingStatus.CONFIRMED) {
+            markTaskSucceededDirect(task.taskId(), now);
+            return new ReconciliationTxResult("ALREADY_CONFIRMED", RecoveryTaskStatus.SUCCEEDED, false, now);
+        }
+        if (booking.getStatus() == BookingStatus.AWAITING_PAYMENT) {
+            markTaskSucceededDirect(task.taskId(), now);
+            return new ReconciliationTxResult("ALREADY_AWAITING_PAYMENT", RecoveryTaskStatus.SUCCEEDED, false, now);
+        }
+        if (booking.getStatus() != BookingStatus.PENDING_SEAT_LOCK) {
+            if (action == ReconciliationAction.PROMOTE_AWAITING_PAYMENT) {
+                enqueueOrReopenSeatRelease(
+                        booking.getId(),
+                        "Compensating release after reconciliation found active reservation for " + booking.getStatus() + " booking",
+                        now
+                );
+                markTaskSucceededDirect(task.taskId(), now);
+                return new ReconciliationTxResult("COMPENSATED_LATE_LOCK", RecoveryTaskStatus.SUCCEEDED, true, now);
+            }
+            boolean compensated = ensureTerminalCompensationIfSeatsReserved(booking, now);
+            markTaskSucceededDirect(task.taskId(), now);
+            return new ReconciliationTxResult(
+                    compensated ? "COMPENSATED_LATE_LOCK" : "ALREADY_TERMINAL",
+                    RecoveryTaskStatus.SUCCEEDED,
+                    compensated,
+                    now
+            );
+        }
+
+        // Booking is still PENDING_SEAT_LOCK
+        if (action == ReconciliationAction.PERMANENT_ANOMALY) {
+            return new ReconciliationTxResult("CONFIRMED_ANOMALY", RecoveryTaskStatus.FAILED, false, now);
+        }
+
+        if (!booking.getExpiresAt().isAfter(now)) {
+            expireBookingEntity(booking, task.bookingId().toString(), now);
+            markTaskSucceededDirect(task.taskId(), now);
+            return new ReconciliationTxResult("EXPIRED", RecoveryTaskStatus.SUCCEEDED, true, now);
+        }
+
+        return switch (action) {
+            case PROMOTE_AWAITING_PAYMENT -> {
+                AwaitingPaymentResult promoted = markAwaitingPayment(
+                        booking.getId(),
+                        lockExpiresAt,
+                        task.bookingId().toString()
+                );
+                String tag = promoted.compensationScheduled() ? "EXPIRED" : "PROMOTED_AWAITING_PAYMENT";
+                yield new ReconciliationTxResult(tag, RecoveryTaskStatus.SUCCEEDED, promoted.compensationScheduled(), now);
+            }
+            case MARK_EXPIRED -> {
+                markExpiredWithoutRelease(booking, reasonOrError, task.bookingId().toString(), now);
+                yield new ReconciliationTxResult("EXPIRED", RecoveryTaskStatus.SUCCEEDED, false, now);
+            }
+            case MARK_FAILED -> {
+                markReservationFailed(booking.getId(), reasonOrError, false, task.bookingId().toString());
+                yield new ReconciliationTxResult(outcomeTag, RecoveryTaskStatus.SUCCEEDED, false, now);
+            }
+            case COMPLETE_ONLY -> {
+                // Invariant: a pending, unexpired booking must never lose its active reconciliation task via COMPLETE_ONLY
+                Instant deferUntil = computeWaitNextAttemptAt(
+                        booking.getCreatedAt(),
+                        booking.getExpiresAt(),
+                        now,
+                        initialBackoffMs,
+                        maxBackoffMs
+                );
+                markTaskDeferredPending(
+                        task.taskId(),
+                        deferUntil,
+                        now,
+                        "Deferred COMPLETE_ONLY: booking remains PENDING_SEAT_LOCK"
+                );
+                yield new ReconciliationTxResult("DEFERRED_STILL_PENDING", RecoveryTaskStatus.PENDING, false, deferUntil);
+            }
+            case WAIT_ASYNC -> {
+                Instant clampedNext = booking.getExpiresAt().isBefore(plannedNextAttemptAt)
+                        ? booking.getExpiresAt().truncatedTo(ChronoUnit.MILLIS)
+                        : plannedNextAttemptAt;
+                if (!clampedNext.equals(plannedNextAttemptAt)) {
+                    markTaskDeferredPending(task.taskId(), clampedNext, now, truncateError(reasonOrError));
+                }
+                yield new ReconciliationTxResult(outcomeTag, RecoveryTaskStatus.PENDING, false, clampedNext);
+            }
+            case RETRY_BACKOFF -> {
+                String tag = appliedTaskStatus == RecoveryTaskStatus.FAILED ? "RETRIES_EXHAUSTED" : outcomeTag;
+                yield new ReconciliationTxResult(tag, appliedTaskStatus, false, plannedNextAttemptAt);
+            }
+            case PERMANENT_ANOMALY -> new ReconciliationTxResult("CONFIRMED_ANOMALY", RecoveryTaskStatus.FAILED, false, now);
+        };
+    }
+
+    private boolean ensureTerminalCompensationIfSeatsReserved(Booking booking, Instant now) {
+        if (booking.getStatus() != BookingStatus.CANCELLED
+                && booking.getStatus() != BookingStatus.EXPIRED
+                && booking.getStatus() != BookingStatus.FAILED) {
+            return false;
+        }
+        Optional<Instant> latestReservedAt = processedEventRepository
+                .findByBookingIdOrderByProcessedAtAsc(booking.getId())
+                .stream()
+                .filter(event -> "SeatsReservedEvent".equals(event.getEventType()))
+                .map(ProcessedEvent::getProcessedAt)
+                .max(Comparator.naturalOrder());
+        if (latestReservedAt.isEmpty()) {
+            return false;
+        }
+
+        Optional<BookingRecoveryTask> releaseOpt =
+                recoveryTaskRepository.findByBookingIdAndTaskType(booking.getId(), RecoveryTaskType.SEAT_RELEASE);
+        if (releaseOpt.isEmpty()) {
+            enqueueOrReopenSeatRelease(
+                    booking.getId(),
+                    "Compensating release for processed SeatsReservedEvent on terminal " + booking.getStatus() + " booking",
+                    now
+            );
+            return true;
+        }
+
+        BookingRecoveryTask existing = releaseOpt.get();
+        if (existing.getStatus() == RecoveryTaskStatus.PENDING
+                || existing.getStatus() == RecoveryTaskStatus.PROCESSING) {
+            return false;
+        }
+        Instant handledAt = existing.getLastAttemptAt() != null
+                ? existing.getLastAttemptAt()
+                : existing.getUpdatedAt();
+        if (handledAt == null || handledAt.isBefore(latestReservedAt.get())) {
+            enqueueOrReopenSeatRelease(
+                    booking.getId(),
+                    "Reopened compensating release for late processed SeatsReservedEvent on " + booking.getStatus() + " booking",
+                    now
+            );
+            return true;
+        }
+        return false;
+    }
+
+    private Instant computeWaitNextAttemptAt(
+            Instant bookingCreatedAt,
+            Instant bookingExpiresAt,
+            Instant now,
+            long initialBackoffMs,
+            long maxBackoffMs
+    ) {
+        long safeInitial = Math.max(initialBackoffMs, 1000L);
+        long safeMax = Math.max(maxBackoffMs, safeInitial);
+        long elapsedMs = bookingCreatedAt != null ? Math.max(0L, now.toEpochMilli() - bookingCreatedAt.toEpochMilli()) : 0L;
+        long delayMs;
+        if (elapsedMs < 30_000L) {
+            delayMs = safeInitial;
+        } else if (elapsedMs < 90_000L) {
+            delayMs = Math.min(safeMax, safeInitial * 2L);
+        } else if (elapsedMs < 180_000L) {
+            delayMs = Math.min(safeMax, safeInitial * 4L);
+        } else {
+            delayMs = Math.min(safeMax, safeInitial * 6L);
+        }
+        Instant candidate = now.plusMillis(delayMs);
+        if (bookingExpiresAt != null) {
+            Instant expiryMillis = bookingExpiresAt.truncatedTo(ChronoUnit.MILLIS);
+            if (expiryMillis.isAfter(now) && candidate.isAfter(expiryMillis)) {
+                return expiryMillis;
+            }
+        }
+        return candidate;
+    }
+
+    private void markTaskDeferredPending(UUID taskId, Instant nextAttemptAt, Instant now, String reason) {
+        recoveryTaskRepository.findById(taskId).ifPresent(task -> {
+            task.setStatus(RecoveryTaskStatus.PENDING);
+            task.setLockedUntil(null);
+            task.setNextAttemptAt(nextAttemptAt);
+            task.setLastAttemptAt(now);
+            task.setLastError(reason);
+            recoveryTaskRepository.saveAndFlush(task);
+        });
+    }
+
+    private void markTaskSucceededDirect(UUID taskId, Instant now) {
+        recoveryTaskRepository.findById(taskId).ifPresent(task -> {
+            if (task.getStatus() != RecoveryTaskStatus.SUCCEEDED) {
+                task.setStatus(RecoveryTaskStatus.SUCCEEDED);
+                task.setLockedUntil(null);
+                task.setLastAttemptAt(now);
+                task.setLastError(null);
+                recoveryTaskRepository.saveAndFlush(task);
+            }
+        });
+    }
+
+    private void markExpiredWithoutRelease(Booking booking, String reason, String correlationId, Instant now) {
+        if (booking.getStatus() != BookingStatus.PENDING_SEAT_LOCK
+                && booking.getStatus() != BookingStatus.AWAITING_PAYMENT) {
+            return;
+        }
+        booking.setStatus(BookingStatus.EXPIRED);
+        booking.setExpiredAt(now);
+        booking.setFailureReason(truncateReason(
+                reason != null && !reason.isBlank() ? reason : "Seat reservation expired in Inventory"
+        ));
+        Booking saved = bookingRepository.save(booking);
+
+        BookingExpiredEvent expiredEvent = new BookingExpiredEvent(
+                saved.getId(),
+                saved.getBookingReference(),
+                saved.getUserId(),
+                saved.getUserEmail(),
+                saved.getShowId(),
+                now
+        );
+        outboxWriter.enqueue(
+                "Booking",
+                saved.getId().toString(),
+                "BookingExpiredEvent",
+                KafkaTopics.BOOKING_EXPIRED,
+                correlationId,
+                expiredEvent
+        );
+    }
+
+    @Transactional
+    public boolean markRecoverySucceeded(UUID taskId, Instant expectedLockedUntil) {
+        return recoveryTaskRepository.markSucceededIfProcessingOwned(
+                taskId,
+                expectedLockedUntil,
+                currentMillis()
+        ) > 0;
+    }
+
+    @Transactional
+    public boolean markRecoveryPermanentFailure(
+            UUID taskId,
+            Instant expectedLockedUntil,
+            int currentRetryCount,
+            String errorMessage
+    ) {
+        Instant now = currentMillis();
+        return recoveryTaskRepository.markAttemptFailedIfProcessingOwned(
+                taskId,
+                expectedLockedUntil,
+                RecoveryTaskStatus.FAILED,
+                currentRetryCount + 1,
+                now,
+                now,
+                truncateError(errorMessage)
+        ) > 0;
+    }
+
+    @Transactional
+    public RecoveryAttemptOutcome markRecoveryRetryOrExhausted(
+            ClaimedRecoveryTask task,
+            long initialBackoffMs,
+            long maxBackoffMs,
+            String errorMessage
+    ) {
+        Instant now = currentMillis();
+        int attempts = task.retryCount() + 1;
+        boolean exhausted = attempts >= task.maxRetries();
+        RecoveryTaskStatus nextStatus = exhausted ? RecoveryTaskStatus.FAILED : RecoveryTaskStatus.PENDING;
+        Instant nextAttemptAt = exhausted
+                ? now
+                : now.plusMillis(computeExponentialBackoffMs(attempts - 1, initialBackoffMs, maxBackoffMs));
+
+        int updated = recoveryTaskRepository.markAttemptFailedIfProcessingOwned(
+                task.id(),
+                task.lockedUntil(),
+                nextStatus,
+                attempts,
+                nextAttemptAt,
+                now,
+                truncateError(errorMessage)
+        );
+        return new RecoveryAttemptOutcome(updated > 0, nextStatus, attempts, nextAttemptAt);
+    }
+
+    private boolean expireBookingEntity(Booking booking, String correlationId, Instant now) {
+        if (booking.getStatus() != BookingStatus.PENDING_SEAT_LOCK
+                && booking.getStatus() != BookingStatus.AWAITING_PAYMENT) {
+            return false;
+        }
+
+        booking.setStatus(BookingStatus.EXPIRED);
+        booking.setExpiredAt(now);
+        booking.setFailureReason("Seat reservation window expired");
+        Booking saved = bookingRepository.save(booking);
+
+        BookingExpiredEvent expiredEvent = new BookingExpiredEvent(
+                saved.getId(),
+                saved.getBookingReference(),
+                saved.getUserId(),
+                saved.getUserEmail(),
+                saved.getShowId(),
+                now
+        );
+
+        outboxWriter.enqueue(
+                "Booking",
+                saved.getId().toString(),
+                "BookingExpiredEvent",
+                KafkaTopics.BOOKING_EXPIRED,
+                correlationId,
+                expiredEvent
+        );
+        enqueueOrReopenSeatRelease(saved.getId(), "Seat reservation window expired", now);
+        return true;
+    }
+
+    private void enqueueOrReopenSeatRelease(UUID bookingId, String reason, Instant now) {
+        String normalizedReason = truncateReason(reason != null && !reason.isBlank() ? reason : "Seat release requested");
+        Optional<BookingRecoveryTask> existingOpt =
+                recoveryTaskRepository.findByBookingIdAndTaskType(bookingId, RecoveryTaskType.SEAT_RELEASE);
+        if (existingOpt.isEmpty()) {
+            recoveryTaskRepository.saveAndFlush(BookingRecoveryTask.builder()
+                    .bookingId(bookingId)
+                    .taskType(RecoveryTaskType.SEAT_RELEASE)
+                    .idempotencyKey("release-" + bookingId)
+                    .reason(normalizedReason)
+                    .status(RecoveryTaskStatus.PENDING)
+                    .retryCount(0)
+                    .maxRetries(Math.max(defaultRecoveryMaxRetries, 1))
+                    .nextAttemptAt(now)
+                    .build());
+            return;
+        }
+
+        BookingRecoveryTask existing = existingOpt.get();
+        if (existing.getStatus() == RecoveryTaskStatus.PENDING) {
+            existing.setReason(normalizedReason);
+            if (existing.getNextAttemptAt().isAfter(now)) {
+                existing.setNextAttemptAt(now);
+            }
+            recoveryTaskRepository.saveAndFlush(existing);
+            return;
+        }
+
+        // Reopen from SUCCEEDED, FAILED, or PROCESSING (invalidating any in-flight lease via lockedUntil = null)
+        existing.setStatus(RecoveryTaskStatus.PENDING);
+        existing.setReason(normalizedReason);
+        existing.setRetryCount(0);
+        existing.setNextAttemptAt(now);
+        existing.setLockedUntil(null);
+        existing.setLastError(null);
+        recoveryTaskRepository.saveAndFlush(existing);
+    }
+
+    private ClaimedRecoveryTask toClaimedTask(BookingRecoveryTask task, Instant leaseUntil) {
+        return new ClaimedRecoveryTask(
+                task.getId(),
+                task.getBookingId(),
+                task.getTaskType(),
+                task.getIdempotencyKey(),
+                task.getReason(),
+                task.getRetryCount(),
+                task.getMaxRetries(),
+                leaseUntil
+        );
+    }
+
+    private void enqueueCancellationEvent(Booking booking, String reason, String correlationId) {
+        List<String> seatNumbers = booking.getSeats().stream().map(BookingSeat::getSeatNumber).toList();
+        BookingCancelledEvent cancelledEvent = new BookingCancelledEvent(
+                booking.getId(),
+                booking.getBookingReference(),
+                booking.getUserId(),
+                booking.getUserEmail(),
+                booking.getShowId(),
+                seatNumbers,
+                truncateReason(reason),
+                booking.getCancelledAt() != null ? booking.getCancelledAt() : currentMillis()
+        );
+
+        outboxWriter.enqueue(
+                "Booking",
+                booking.getId().toString(),
+                "BookingCancelledEvent",
+                KafkaTopics.BOOKING_CANCELLED,
+                correlationId,
+                cancelledEvent
+        );
+    }
+
+    private long computeExponentialBackoffMs(int exponent, long initialMs, long maxMs) {
+        int clampedExponent = Math.max(0, Math.min(exponent, 20));
+        long multiplier = 1L << clampedExponent;
+        if (initialMs > Long.MAX_VALUE / multiplier) {
+            return maxMs;
+        }
+        return Math.min(maxMs, initialMs * multiplier);
+    }
+
+    private Instant currentMillis() {
+        return Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    }
+
+    private String truncateReason(String reason) {
+        if (reason == null) {
+            return null;
+        }
+        String trimmed = reason.trim();
+        return trimmed.length() > 255 ? trimmed.substring(0, 255) : trimmed;
+    }
+
+    private String truncateError(String error) {
+        if (error == null || error.isBlank()) {
+            return "Unknown recovery error";
+        }
+        String trimmed = error.trim();
+        return trimmed.length() > MAX_ERROR_LENGTH ? trimmed.substring(0, MAX_ERROR_LENGTH) : trimmed;
+    }
+}
