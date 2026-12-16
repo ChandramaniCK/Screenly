@@ -75,6 +75,8 @@ class BookingE2ESyncIntegrationTest {
         registry.add("screenly.inventory.reservation-mode", () -> "SYNC_HTTP");
         registry.add("screenly.internal-auth.secret", () -> E2ETestEnvironment.TEST_INTERNAL_AUTH_SECRET);
         registry.add("screenly.internal-auth.max-age-seconds", () -> "60");
+        registry.add("screenly.internal-service-auth.secret", () -> E2ETestEnvironment.TEST_INTERNAL_SERVICE_SECRET);
+        registry.add("screenly.internal-service-auth.max-age-seconds", () -> "60");
         registry.add("screenly.http.connect-timeout-ms", () -> "2000");
         registry.add("screenly.http.read-timeout-ms", () -> "1200");
         registry.add("screenly.booking.max-active-per-user", () -> "3");

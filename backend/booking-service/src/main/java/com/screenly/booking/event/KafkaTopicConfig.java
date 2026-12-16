@@ -50,4 +50,14 @@ public class KafkaTopicConfig {
     public NewTopic seatsExpiredDltTopic() {
         return TopicBuilder.name(KafkaTopics.SEATS_EXPIRED + KafkaTopics.DLT_SUFFIX).partitions(3).replicas(1).build();
     }
+
+    @Bean
+    public NewTopic paymentSuccessDltTopic() {
+        return TopicBuilder.name(KafkaTopics.PAYMENT_SUCCESS + KafkaTopics.DLT_SUFFIX).partitions(3).replicas(1).build();
+    }
+
+    @Bean
+    public NewTopic paymentFailedDltTopic() {
+        return TopicBuilder.name(KafkaTopics.PAYMENT_FAILED + KafkaTopics.DLT_SUFFIX).partitions(3).replicas(1).build();
+    }
 }

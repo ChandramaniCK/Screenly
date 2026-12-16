@@ -10,8 +10,8 @@ Screenly strictly follows **Database-per-Service** isolation in PostgreSQL 16. E
 | :--- | :--- | :--- | :--- |
 | `user-service` | `screenly_users` | `users` | `V1` implemented |
 | `event-catalog-service` | `screenly_catalog` | `cities`, `venues`, `screens`, `screen_seat_templates`, `events`, `shows`, `outbox_events` | `V1` implemented |
-| `booking-service` | `screenly_bookings` | `bookings`, `booking_seats`, `booking_recovery_tasks`, `outbox_events`, `processed_events` | `V1`–`V4` implemented |
-| `seat-inventory-service` | `screenly_inventory` | `show_seats`, `outbox_events`, `processed_events` | Planned (Phase 4) |
+| `booking-service` | `screenly_bookings` | `bookings`, `booking_seats`, `booking_recovery_tasks`, `outbox_events`, `processed_events` | `V1`–`V5` implemented |
+| `seat-inventory-service` | `screenly_inventory` | `show_inventories`, `seat_reservations`, `show_seats`, `seat_reservation_items`, `outbox_events`, `processed_events` | `V1` implemented (Phase 4.1) |
 | `payment-service` | `screenly_payments` | `payments`, `payment_expectations`, `outbox_events`, `processed_events` | Planned (Phase 5) |
 | `notification-service` | `screenly_notifications` | `notifications`, `processed_events` | Planned (Phase 6) |
 
@@ -41,21 +41,20 @@ Screenly strictly follows **Database-per-Service** isolation in PostgreSQL 16. E
 - **`shows`**: `id` (`UUID` PK), `event_id` (`UUID` FK → `events.id`), `screen_id` (`UUID` FK → `screens.id`), `show_date` (`DATE`), `start_time` (`TIMESTAMPTZ`), `end_time` (`TIMESTAMPTZ`), `price_multiplier` (`NUMERIC(5,2)` DEFAULT `1.00`), `status` (`VARCHAR(20)` — `SCHEDULED`, `CANCELLED`).
 - **`outbox_events`**: Standard Transactional Outbox table.
 
-### C. `screenly_inventory` (`seat-inventory-service`)
+### C. `screenly_inventory` (`seat-inventory-service` — Flyway `V1`)
+- **`show_inventories`**
+  - `show_id` (`UUID` PK), `event_id` (`UUID` NOT NULL), `screen_id` (`UUID` NOT NULL), `show_start_time` (`TIMESTAMPTZ` NOT NULL), `total_seats` (`INT` NOT NULL `> 0`), `status` (`VARCHAR(20)` — `ACTIVE`, `CANCELLED`), `version` (`BIGINT` NOT NULL DEFAULT 0), `created_at`, `updated_at`.
+  - **Index**: `idx_show_inventories_status_start` on `(status, show_start_time)`.
+- **`seat_reservations`**
+  - `id` (`UUID` PK), `booking_id` (`UUID` UNIQUE NOT NULL), `show_id` (`UUID` FK → `show_inventories.show_id` ON DELETE RESTRICT), `idempotency_key` (`VARCHAR(128)` nullable, scoped `UNIQUE (show_id, idempotency_key)` for `SYNC_HTTP` creates while allowing multiple `NULL` `ASYNC_EVENT` requests), `request_hash` (`VARCHAR(64)`), `status` (`VARCHAR(20)` — `RESERVED`, `CONFIRMED`, `RELEASED`, `EXPIRED`), `seat_count` (`INT` NOT NULL `> 0`), `expires_at`, `confirmed_at`, `released_at`, `expired_at`, `release_reason` (`VARCHAR(255)`), `version` (`BIGINT` NOT NULL DEFAULT 0), `created_at`, `updated_at`.
+  - **Constraints/Indexes**: `UNIQUE (booking_id)`, `UNIQUE (show_id, idempotency_key)`, `CHECK (idempotency_key IS NULL OR LENGTH(TRIM(idempotency_key)) > 0)`, `idx_seat_reservations_status_expires` on `(status, expires_at)`, `idx_seat_reservations_show_status` on `(show_id, status)`.
 - **`show_seats`**
-  - `id` (`UUID` PK)
-  - `show_id` (`UUID` NOT NULL)
-  - `seat_number` (`VARCHAR(16)` NOT NULL)
-  - `row_label` (`VARCHAR(8)` NOT NULL)
-  - `column_number` (`INT` NOT NULL)
-  - `seat_tier` (`VARCHAR(30)` NOT NULL)
-  - `price` (`NUMERIC(10,2)` NOT NULL)
-  - `status` (`VARCHAR(20)` NOT NULL — `AVAILABLE`, `LOCKED`, `BOOKED`)
-  - `locked_by_booking_id` (`UUID`)
-  - `lock_expires_at` (`TIMESTAMPTZ`)
-  - `version` (`BIGINT` NOT NULL DEFAULT 0 — optimistic locking safeguard)
-  - **Constraints/Indexes**: `UNIQUE (show_id, seat_number)`, index on `(status, lock_expires_at)` for fast expiration sweeper queries.
-- **`outbox_events`**, **`processed_events`**.
+  - `id` (`UUID` PK), `show_id` (`UUID` FK → `show_inventories.show_id` ON DELETE CASCADE), `seat_number` (`VARCHAR(16)` NOT NULL), `row_label` (`VARCHAR(8)` NOT NULL), `column_number` (`INT` NOT NULL `> 0`), `seat_tier` (`VARCHAR(30)` NOT NULL), `price` (`NUMERIC(10,2)` NOT NULL `>= 0`), `status` (`VARCHAR(20)` NOT NULL — `AVAILABLE`, `LOCKED`, `BOOKED`), `active_reservation_id` (`UUID` FK → `seat_reservations.id` ON DELETE RESTRICT), `locked_by_booking_id` (`UUID`), `lock_expires_at` (`TIMESTAMPTZ`), `booked_at` (`TIMESTAMPTZ`), `version` (`BIGINT` NOT NULL DEFAULT 0), `created_at`, `updated_at`.
+  - **Constraints/Indexes**: `UNIQUE (show_id, seat_number)` (`uk_show_seat`, aligned with Event Catalog's seat layout uniqueness), hold-state invariant `chk_show_seat_hold_state` (requiring `booked_at IS NOT NULL` when `BOOKED`), indexes `idx_show_seats_show_status (show_id, status)`, `idx_show_seats_status_expires (status, lock_expires_at)`, and `idx_show_seats_active_reservation (active_reservation_id)`.
+- **`seat_reservation_items`**
+  - `id` (`UUID` PK), `reservation_id` (`UUID` FK → `seat_reservations.id` ON DELETE CASCADE), `show_seat_id` (`UUID` FK → `show_seats.id` ON DELETE RESTRICT), `seat_number` (`VARCHAR(16)` NOT NULL), `created_at` (`TIMESTAMPTZ` NOT NULL).
+  - **Constraints/Indexes**: `UNIQUE (reservation_id, show_seat_id)`, `UNIQUE (reservation_id, seat_number)`, indexes on `(reservation_id)` and `(show_seat_id)`.
+- **`outbox_events`**, **`processed_events`** (`V1`: includes `locked_until`/`last_error` on outbox and `booking_id`/`show_id` on `processed_events` with `idx_inventory_outbox_claim`, `idx_inventory_outbox_aggregate_event`, `idx_inventory_processed_booking`, `idx_inventory_processed_show`).
 
 ### D. `screenly_bookings` (`booking-service`)
 - **`bookings`**
@@ -72,7 +71,7 @@ Screenly strictly follows **Database-per-Service** isolation in PostgreSQL 16. E
   - `show_start_time` (`TIMESTAMP WITH TIME ZONE` NOT NULL)
   - `total_amount` (`NUMERIC(10,2)` NOT NULL)
   - `currency` (`VARCHAR(10)` NOT NULL)
-  - `status` (`VARCHAR(30)` NOT NULL — `PENDING_SEAT_LOCK`, `AWAITING_PAYMENT`, `CONFIRMED`, `CANCELLED`, `FAILED`, `EXPIRED`)
+  - `status` (`VARCHAR(30)` NOT NULL — `PENDING_SEAT_LOCK`, `AWAITING_PAYMENT`, `CONFIRMING_PAYMENT`, `CONFIRMED`, `CANCELLED`, `FAILED`, `EXPIRED`)
   - `reservation_mode` (`VARCHAR(20)` NOT NULL DEFAULT `'SYNC_HTTP'` — `SYNC_HTTP`, `ASYNC_EVENT`, added in Flyway `V3`)
   - `failure_reason` (`VARCHAR(255)`)
   - `transaction_reference` (`VARCHAR(64)`)
@@ -91,10 +90,10 @@ Screenly strictly follows **Database-per-Service** isolation in PostgreSQL 16. E
   - `seat_tier` (`VARCHAR(30)` NOT NULL)
   - `price` (`NUMERIC(10,2)` NOT NULL)
   - **Constraints/Indexes**: `UNIQUE (booking_id, seat_number)`, index on `(booking_id)`.
-- **`booking_recovery_tasks`** (Flyway `V3`)
+- **`booking_recovery_tasks`** (Flyway `V3` + `V5`)
   - `id` (`UUID` PK)
   - `booking_id` (`UUID` FK → `bookings.id` ON DELETE CASCADE)
-  - `task_type` (`VARCHAR(40)` NOT NULL — `STALE_LOCK_RECONCILE`, `SEAT_RELEASE`)
+  - `task_type` (`VARCHAR(40)` NOT NULL — `STALE_LOCK_RECONCILE`, `SEAT_RELEASE`, `PAYMENT_CONFIRM`, `PAYMENT_RECONCILE`, updated in Flyway `V5`)
   - `idempotency_key` (`VARCHAR(128)` NOT NULL)
   - `reason` (`VARCHAR(255)`)
   - `status` (`VARCHAR(20)` NOT NULL — `PENDING`, `PROCESSING`, `SUCCEEDED`, `FAILED`)
@@ -104,14 +103,15 @@ Screenly strictly follows **Database-per-Service** isolation in PostgreSQL 16. E
   - `locked_until` (`TIMESTAMP WITH TIME ZONE`)
   - `last_attempt_at` (`TIMESTAMP WITH TIME ZONE`)
   - `last_error` (`VARCHAR(500)`)
+  - `source_event_id` (`UUID`, added in Flyway `V5`), `source_event_type` (`VARCHAR(128)`, `V5`), `transaction_reference` (`VARCHAR(64)`, `V5`)
   - `created_at` (`TIMESTAMP WITH TIME ZONE` NOT NULL)
   - `updated_at` (`TIMESTAMP WITH TIME ZONE` NOT NULL)
   - **Constraints/Indexes**: `UNIQUE (booking_id, task_type)`, index `idx_recovery_tasks_poll` on `(status, next_attempt_at, locked_until)` (Flyway `V3`), and task-type-leading index `idx_recovery_tasks_type_poll` on `(task_type, status, next_attempt_at, locked_until)` (Flyway `V4`).
 - **`outbox_events`**, **`processed_events`** (`BookingOutboxRelay` claims `PENDING` outbox rows with `FOR UPDATE SKIP LOCKED` into leased `PROCESSING` rows via `locked_until` + `last_error`, publishes outside DB transactions, and updates in TX2; Flyway `V4` adds `idx_outbox_aggregate_event` on `(aggregate_type, aggregate_id, event_type)` for reconciliation lookup; `BookingSagaConsumer` deduplicates Kafka events atomically using `INSERT ... ON CONFLICT (event_id) DO NOTHING`, recording nullable `booking_id` indexed by `idx_processed_events_booking_id` from Flyway `V4`).
-- **Schema Status**: Flyway `V1__init_bookings_schema.sql`, `V2__booking_idempotency_and_outbox_lease.sql`, `V3__booking_lifecycle_recovery.sql`, and `V4__reconciliation_indexes_and_processed_booking.sql`; `@Version` optimistic locking protects concurrent transitions across REST cancellations, Kafka Saga events, `BookingExpirationScheduler`, and `BookingReconciliationExecutor`.
+- **Schema Status**: Flyway `V1__init_bookings_schema.sql`, `V2__booking_idempotency_and_outbox_lease.sql`, `V3__booking_lifecycle_recovery.sql`, `V4__reconciliation_indexes_and_processed_booking.sql`, and `V5__payment_confirmation_recovery.sql`; `@Version` optimistic locking and `FOR UPDATE` row locks protect concurrent transitions across REST cancellations, Kafka Saga events, `BookingExpirationScheduler`, and `BookingReconciliationExecutor`.
 
 ### E. `screenly_payments` (`payment-service`)
-- **`payment_expectations`** (local Saga projection built from `SeatsReservedEvent`)
+- **`payment_expectations`** (local Saga projection built primarily from `BookingCreatedEvent`, plus optional `SeatsReservedEvent` support)
   - `booking_id` (`UUID` PK)
   - `booking_reference` (`VARCHAR(32)` NOT NULL)
   - `user_id` (`UUID` NOT NULL)
@@ -154,8 +154,8 @@ Screenly strictly follows **Database-per-Service** isolation in PostgreSQL 16. E
 
 ## 3. Shared Reliability Tables & Redis Responsibilities
 
-- **`outbox_events`**: `id` (`UUID` PK), `aggregate_type`, `aggregate_id`, `event_type`, `topic`, `payload` (`TEXT`), `status` (`PENDING`/`PROCESSING`/`PUBLISHED`/`FAILED` in `booking-service`; `PENDING`/`PUBLISHED`/`FAILED` in `event-catalog-service`), `retry_count`, `created_at`, `published_at`, plus `locked_until` and `last_error` in `booking-service` (`V2`).
-- **`processed_events`**: `event_id` (`UUID` PK), `event_type`, `processed_at`, plus nullable `booking_id` (`UUID`) indexed by `idx_processed_events_booking_id` in `booking-service` (`V4`).
+- **`outbox_events`**: `id` (`UUID` PK), `aggregate_type`, `aggregate_id`, `event_type`, `topic`, `payload` (`TEXT`), `status` (`PENDING`/`PROCESSING`/`PUBLISHED`/`FAILED` in `booking-service` and `seat-inventory-service`; `PENDING`/`PUBLISHED`/`FAILED` in `event-catalog-service`), `retry_count`, `created_at`, `published_at`, plus `locked_until` and `last_error` in `booking-service` (`V2`) and `seat-inventory-service` (`V1`).
+- **`processed_events`**: `event_id` (`UUID` PK), `event_type`, `processed_at`, plus nullable `booking_id` (`UUID`) indexed by `idx_processed_events_booking_id` in `booking-service` (`V4`), and `booking_id`/`show_id` in `seat-inventory-service` (`V1`).
 - **Redis 7 Responsibilities**:
   - **Implemented (Phase 2 — `event-catalog-service`)**: Caches `catalog_cities` (15m TTL), `catalog_event_details` (5m TTL), and `catalog_event_shows` (2m TTL) with type-safe JSON serialization (`RedisCacheConfig`).
-  - **Planned (Phase 4 — `seat-inventory-service`)**: 5-minute atomic Lua seat lock keys (`screenly:seat-lock:{showId}:{seatNumber}`). `booking-service` does not require Redis.
+  - **Implemented (Phase 4.3 — `seat-inventory-service`)**: 5-minute atomic Lua seat lock keys (`screenly:seat-lock:{showId}:{seatNumber}` -> `bookingId`, `EX ttlSeconds`) with owner-safe Lua release and stale-key reconciliation against PostgreSQL. `booking-service` does not require Redis.

@@ -68,6 +68,8 @@ public class JwtAuthenticationFilter implements GlobalFilter, Ordered {
                     headers.remove(SecurityHeaders.HEADER_USER_EMAIL);
                     headers.remove(SecurityHeaders.HEADER_USER_ROLE);
                     headers.remove(SecurityHeaders.HEADER_INTERNAL_AUTH);
+                    headers.remove(SecurityHeaders.HEADER_INTERNAL_SERVICE_AUTH);
+                    headers.remove(SecurityHeaders.HEADER_INTERNAL_SERVICE_NAME);
                 });
 
         String rawPath = request.getURI().getRawPath();

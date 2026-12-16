@@ -45,6 +45,8 @@ public final class E2ETestEnvironment {
             "screenly-e2e-test-jwt-secret-key-minimum-64-characters-long-0123456789";
     public static final String TEST_INTERNAL_AUTH_SECRET =
             "screenly-e2e-internal-auth-secret-minimum-32-chars-0123456789";
+    public static final String TEST_INTERNAL_SERVICE_SECRET =
+            "screenly-e2e-internal-service-secret-min-32-chars-0123456789";
     public static final String TEST_ADMIN_EMAIL = "admin@screenly.dev";
     public static final String TEST_ADMIN_PASSWORD = "E2eAdminPassword!2026";
 

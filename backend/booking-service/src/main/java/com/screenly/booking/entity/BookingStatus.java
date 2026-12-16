@@ -6,6 +6,7 @@ package com.screenly.booking.entity;
 public enum BookingStatus {
     PENDING_SEAT_LOCK,
     AWAITING_PAYMENT,
+    CONFIRMING_PAYMENT,
     CONFIRMED,
     CANCELLED,
     FAILED,

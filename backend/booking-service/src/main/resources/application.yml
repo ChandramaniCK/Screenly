@@ -83,3 +83,7 @@ screenly:
   internal-auth:
     secret: ${SCREENLY_INTERNAL_AUTH_SECRET}
     max-age-seconds: ${SCREENLY_INTERNAL_AUTH_MAX_AGE_SECONDS:60}
+  internal-service-auth:
+    secret: ${SCREENLY_INTERNAL_SERVICE_SECRET}
+    max-age-seconds: ${SCREENLY_INTERNAL_SERVICE_MAX_AGE_SECONDS:60}
+    service-name: ${spring.application.name:booking-service}

@@ -75,6 +75,8 @@ class BookingE2EAsyncIntegrationTest {
         registry.add("screenly.inventory.reservation-mode", () -> "ASYNC_EVENT");
         registry.add("screenly.internal-auth.secret", () -> E2ETestEnvironment.TEST_INTERNAL_AUTH_SECRET);
         registry.add("screenly.internal-auth.max-age-seconds", () -> "60");
+        registry.add("screenly.internal-service-auth.secret", () -> E2ETestEnvironment.TEST_INTERNAL_SERVICE_SECRET);
+        registry.add("screenly.internal-service-auth.max-age-seconds", () -> "60");
         registry.add("screenly.booking.reconciliation.stale-threshold-ms", () -> "10000");
         registry.add("screenly.scheduling.enabled", () -> "true");
     }

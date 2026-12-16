@@ -104,7 +104,7 @@ All Booking Service endpoints authenticate requests via Gateway-injected identit
 | `GET` | `/api/bookings` | `USER`, `ADMIN` | `?page=0&size=20&sortBy=createdAt&sortDir=desc` (`page >= 0`, `1 <= size <= 50`; allowed `sortBy`: `createdAt`, `updatedAt`, `showStartTime`, `status`; `sortDir`: `asc`, `desc`) | `200 OK` — `ApiResponse<PageResponse<BookingResponse>>`; `400 VALIDATION_FAILED` / `INVALID_PAGINATION` / `INVALID_SORT` on invalid parameters |
 | `GET` | `/api/bookings/{bookingId}` | Owner or `ADMIN` | Path `UUID` | `200 OK` — `ApiResponse<BookingResponse>` |
 | `GET` | `/api/bookings/reference/{bookingReference}` | Owner or `ADMIN` | Path `String` (`^[A-Za-z0-9-]+$`, max 32 chars, e.g. `SCR-20261214-...`) | `200 OK` — `ApiResponse<BookingResponse>` |
-| `POST` | `/api/bookings/{bookingId}/cancel` | Owner or `ADMIN` | Optional `{ reason? }` (max 255 chars) | `200 OK` — `ApiResponse<BookingResponse>` |
+| `POST` | `/api/bookings/{bookingId}/cancel` | Owner or `ADMIN` | Optional `{ reason? }` (max 255 chars) | `200 OK` — `ApiResponse<BookingResponse>`; `409 PAYMENT_CONFIRMATION_IN_PROGRESS` / `BOOKING_ALREADY_CONFIRMED` if payment confirmation is in flight or completed |
 
 ### Gateway Access Control for `/api/inventory/**` & Internal Booking-to-Inventory Path
 
@@ -119,9 +119,38 @@ All Booking Service endpoints authenticate requests via Gateway-injected identit
 
 | Method | Path | Headers | Request Body | Response |
 | :--- | :--- | :--- | :--- | :--- |
-| `POST` | `/api/inventory/reservations` | `Idempotency-Key`, `X-Correlation-Id` | `{ bookingId, showId, seatNumbers, ttlSeconds }` | `200`/`201` — `{ bookingId, showId, status: "RESERVED", reservedSeats, lockExpiresAt }` (`409` conflict, `400` bad request, `404` show not found, `5xx`/timeout → ambiguous outcome) |
-| `GET` | `/api/inventory/reservations/{bookingId}` | `X-Correlation-Id` | — | `200 OK` — `{ bookingId, showId, status: "RESERVED\|RELEASED\|EXPIRED\|CONFIRMED", reservedSeats, lockExpiresAt }`; `404 Not Found` → distinct `NOT_FOUND`; `5xx`/timeout/malformed → retryable `DownstreamServiceException` (`503`) |
-| `POST` | `/api/inventory/reservations/{bookingId}/release` | `Idempotency-Key`, `X-Correlation-Id` | `{ reason }` | `200 OK` → `RELEASED`; `404 Not Found` → `ALREADY_ABSENT`; `409 Conflict` → permanently confirmed (non-retryable); `400` → invalid request; `5xx`/timeout → retryable `503` |
+| `POST` | `/api/inventory/reservations` | `X-Internal-Service`, `X-Internal-Service-Auth`, `Idempotency-Key`, `X-Correlation-Id` | `{ bookingId, showId, seatNumbers, ttlSeconds? }` | `201 Created` on initial lock, `200 OK` on idempotent replay — `ApiResponse<SeatReservationResponse>` (`{ bookingId, showId, status: "RESERVED\|CONFIRMED\|...", reservedSeats, lockExpiresAt }`); `409 SEATS_UNAVAILABLE` / `SHOW_CANCELLED` / `IDEMPOTENCY_KEY_REUSED`, `400`, `404`, `5xx`/timeout → ambiguous outcome |
+| `GET` | `/api/inventory/reservations/{bookingId}` | `X-Internal-Service`, `X-Internal-Service-Auth`, `X-Correlation-Id` | — | `200 OK` — `ApiResponse<SeatReservationResponse>` (`status: "RESERVED\|RELEASED\|EXPIRED\|CONFIRMED"`); `404` → distinct `NOT_FOUND`; `5xx`/timeout/malformed → retryable `DownstreamServiceException` (`503`) |
+| `POST` | `/api/inventory/reservations/{bookingId}/confirm` | `X-Internal-Service`, `X-Internal-Service-Auth`, `X-Correlation-Id` | Optional `{ transactionReference? }` | `200 OK` — `ApiResponse<SeatReservationResponse>` (`status: "CONFIRMED"`, seats `LOCKED -> BOOKED`); `404` if reservation absent; `409 RESERVATION_EXPIRED` / `RESERVATION_RELEASED` / `RESERVATION_STATE_CONFLICT` if no longer confirmable (`booking-service` transitions `AWAITING_PAYMENT`/`PENDING_SEAT_LOCK -> CONFIRMING_PAYMENT -> CONFIRMED` via durable `PAYMENT_CONFIRM` recovery and never silently drops mismatched payments) |
+| `POST` | `/api/inventory/reservations/{bookingId}/release` | `X-Internal-Service`, `X-Internal-Service-Auth`, `Idempotency-Key` (client header optional), `X-Correlation-Id` | Optional `{ reason? }` | `200 OK` (`status: "RELEASED"` or idempotent replay for `RELEASED`/`EXPIRED`) → `RELEASED`; `404` → `ALREADY_ABSENT`; `409` → permanently confirmed (`BOOKING_ALREADY_CONFIRMED`, non-retryable); `400` → invalid request; `5xx`/timeout → retryable `503` |
+
+---
+
+## Phase 4 (Completed Phases 4.1–4.3): Seat Inventory Service Endpoints (`/api/inventory/**`)
+
+### Public Availability Endpoint
+
+| Method | Path | Role | Request / Query | Response |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/inventory/shows/{showId}/seats` | Public | Path `UUID` | `200 OK` — `ApiResponse<ShowSeatAvailabilityResponse>` (`showId`, `eventId`, `screenId`, `showStartTime`, `status`, `totalSeats`, `availableSeats`, `lockedSeats`, `bookedSeats`, `seats: [{ seatId, seatNumber, rowLabel, columnNumber, seatTier, price, status }]`); `404 RESOURCE_NOT_FOUND` if show inventory not materialized; `400 BAD_REQUEST` on malformed UUID |
+
+- **Cancelled Show Semantics & Lifecycle Limitation**: Shows cancelled before or after materialization report `status: "CANCELLED"`, `availableSeats: 0`, and unlocked seats as `"UNAVAILABLE"` so cancelled shows never expose bookable seats. `POST /api/inventory/reservations` also rejects cancelled shows with `409 SHOW_CANCELLED`. Note that `event-catalog-service` does not yet publish a dedicated `ShowCancelledEvent` when an already-materialized show is later cancelled via `PUT /api/admin/catalog/shows/{showId}`; full real-time post-materialization cancellation sync remains a follow-up Catalog event contract.
+
+### Internal Reservation Endpoints (`/api/inventory/reservations/**` — `ROLE_INTERNAL_SERVICE` Only)
+
+| Method | Path | Required Role | Auth & Behavior Summary |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/inventory/reservations` | `ROLE_INTERNAL_SERVICE` | Acquires all-or-nothing Redis Lua seat locks (`screenly:seat-lock:{showId}:{seatNumber}`), commits authoritative `LOCKED` `show_seats` + `seat_reservations` + `seat_reservation_items` + `SeatsReservedEvent` outbox in PostgreSQL (releasing Redis keys on DB failure/rollback, and reconciling stale Redis keys when PostgreSQL already shows `RELEASED`/`EXPIRED`). |
+| `GET` | `/api/inventory/reservations/{bookingId}` | `ROLE_INTERNAL_SERVICE` | Returns current reservation status (`RESERVED`, `CONFIRMED`, `RELEASED`, `EXPIRED`) and seat list from PostgreSQL (`404` if unknown). |
+| `POST` | `/api/inventory/reservations/{bookingId}/confirm` | `ROLE_INTERNAL_SERVICE` | Transitions `RESERVED -> CONFIRMED` (`show_seats`: `LOCKED -> BOOKED`) before removing Redis locks; idempotent for already `CONFIRMED`; rejects expired/released/conflicting holds with `409`. |
+| `POST` | `/api/inventory/reservations/{bookingId}/release` | `ROLE_INTERNAL_SERVICE` | Transitions `RESERVED -> RELEASED`, unlocks DB seats `LOCKED -> AVAILABLE`, deletes Redis keys only when owned by `bookingId` via Lua, succeeds idempotently if already `RELEASED`/`EXPIRED`, and refuses `CONFIRMED` reservations (`409`). |
+
+### Security Boundary (`seat-inventory-service`)
+
+- Only `GET /api/inventory/shows/**`, `/actuator/health`, and `/actuator/info` are permitted without authentication.
+- `api-gateway` strips client-supplied `X-User-*`, `X-Internal-Auth`, `X-Internal-Service-Auth`, and `X-Internal-Service` headers before routing.
+- `/api/inventory/reservations/**` requires `ROLE_INTERNAL_SERVICE` authenticated via `X-Internal-Service-Auth` + `X-Internal-Service` (signed by `InternalServiceAssertionService` over `serviceName`, `timestamp`, `httpMethod`, and canonical `requestPath` using HMAC-SHA256 with `SCREENLY_INTERNAL_SERVICE_SECRET` >= 32 bytes and constant-time comparison). `SeatInventoryClient` signs all sync, lookup, confirm, and release calls consistently and forwards `X-User-Id` only when user context exists for audit tracing; forwarded user headers alone never grant authentication (`401 UNAUTHORIZED` when missing, `403 FORBIDDEN` when presenting user auth without service auth).
+- Private-network isolation and/or mTLS remain required between `booking-service` and `seat-inventory-service` to protect assertions within the short (`60s` + `15s` skew) validity window.
 
 ---
 
@@ -129,6 +158,5 @@ All Booking Service endpoints authenticate requests via Gateway-injected identit
 
 | Service | Base Path | Auth | Planned Phase |
 | :--- | :--- | :--- | :--- |
-| `seat-inventory-service` | `/api/inventory/shows/**` (`GET` only) | Public (seat map); `/api/inventory/reservations/**` blocked at Gateway (`403`) | Phase 4 |
 | `payment-service` | `/api/payments/**` | `USER`, `ADMIN` | Phase 5 |
 | `notification-service` | `/api/notifications/**` | `USER`, `ADMIN` | Phase 6 |

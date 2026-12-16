@@ -136,6 +136,28 @@ public interface BookingRecoveryTaskRepository extends JpaRepository<BookingReco
     );
 
     /**
+     * Marks a reconciliation task SUCCEEDED while preserving an informative audit note in lastError.
+     */
+    @Modifying
+    @Query("""
+            UPDATE BookingRecoveryTask t
+            SET t.status = com.screenly.booking.entity.RecoveryTaskStatus.SUCCEEDED,
+                t.lockedUntil = null,
+                t.lastAttemptAt = :attemptedAt,
+                t.lastError = :auditNote,
+                t.updatedAt = :attemptedAt
+            WHERE t.id = :id
+              AND t.status = com.screenly.booking.entity.RecoveryTaskStatus.PROCESSING
+              AND t.lockedUntil = :expectedLockedUntil
+            """)
+    int markReconcileCompletedIfProcessingOwned(
+            @Param("id") UUID id,
+            @Param("expectedLockedUntil") Instant expectedLockedUntil,
+            @Param("attemptedAt") Instant attemptedAt,
+            @Param("auditNote") String auditNote
+    );
+
+    /**
      * Updates retry/failure state only if the task is still PROCESSING and owned by the expected lease timestamp.
      * Requires an active database transaction.
      */

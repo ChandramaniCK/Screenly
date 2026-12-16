@@ -5,5 +5,7 @@ package com.screenly.booking.entity;
  */
 public enum RecoveryTaskType {
     STALE_LOCK_RECONCILE,
-    SEAT_RELEASE
+    SEAT_RELEASE,
+    PAYMENT_CONFIRM,
+    PAYMENT_RECONCILE
 }

@@ -231,3 +231,104 @@ Chronological record of architectural decisions, implementations, and verificati
   - Updated `README.md`, `docs/ARCHITECTURE.md`, `docs/API_DOCUMENTATION.md`, `docs/DATABASE_DESIGN.md`, `docs/KAFKA_EVENTS.md`, `docs/SETUP_GUIDE.md`, and `docs/PROJECT_PROGRESS.md` to reflect the verified Phases 0–3.6 codebase (`SYNC_HTTP` vs `ASYNC_EVENT` booking flows, `SeatReservationRequestedEvent`, `booking_recovery_tasks` and Flyway `V1`–`V4`, short-TX lease outbox parameters, `GET /api/bookings` sorting parameters, Gateway raw-path canonicalization and `X-Internal-Auth` scope, Windows CMD startup order, and clear separation of implemented services from Phase 4–7 deferred modules).
   - Verified `.env` remains Git-ignored and untracked, `.env.example` holds placeholder values only, zero hardcoded credentials/private keys/tokens exist in tracked or untracked source/docs, and production configs fail closed when `DB_PASSWORD`, `SCREENLY_JWT_SECRET`, `SCREENLY_INTERNAL_AUTH_SECRET`, or `SCREENLY_ADMIN_PASSWORD` are missing/invalid.
   - Executed release verification across all 9 modules (`mvn -f backend/pom.xml clean test`, `mvn -f backend/pom.xml clean package -DskipTests`, `git diff --check`, and `docker compose config -q`).
+
+---
+
+## 2026-12-16 — Phase 4.1: Seat Inventory Service Foundation & Database Design
+
+- **Implemented `seat-inventory-service` Database & Entity Foundation (`8084`)**:
+  - Configured `backend/seat-inventory-service/src/main/resources/application.yml` (port `8084`, `screenly_inventory` PostgreSQL via `DB_HOST`/`DB_PORT`/`DB_USER`/`DB_PASSWORD`, Hibernate `ddl-auto: validate`, `time_zone: UTC`, Flyway, Redis, Kafka `inventory-group`, actuator `health,info`) and added `h2` + `testcontainers` PostgreSQL test dependencies in `backend/seat-inventory-service/pom.xml`.
+  - Created Flyway migration `V1__init_inventory_schema.sql` owning `show_inventories`, `seat_reservations`, `show_seats`, `seat_reservation_items`, `outbox_events`, and `processed_events` with foreign keys, `@Version` optimistic locking, `(show_id, seat_number)` & `(show_id, row_label, column_number)` uniqueness, reservation `booking_id`/`idempotency_key` uniqueness, hold-state invariant check constraints (`chk_show_seat_hold_state`), and indexes for show availability, expiry sweeps, and outbox/processed lookups.
+  - Implemented enums (`ShowInventoryStatus`, `SeatStatus`, `ReservationStatus`, `OutboxStatus`), entities (`ShowInventory`, `SeatReservation`, `ShowSeat`, `SeatReservationItem`, `OutboxEvent`, `ProcessedEvent`), and Spring Data JPA repositories without adding reservation workflows, Redis locking, Kafka handlers, or schedulers yet.
+- **Verification**:
+  - Added `InventoryRepositoryFlywayTest` (`5` tests on H2 PostgreSQL mode) and `InventoryPostgresMigrationTest` (`1` Testcontainers PostgreSQL 16 test) verifying DDL validation, duplicate `(show_id, seat_number)` rejection, cross-show seat reuse, reservation/item uniqueness, FKs, state `CHECK` constraints, optimistic locking, and lifecycle retention of `seat_reservation_items` on seat unlock.
+  - Full reactor verification passed: `mvn -f backend/pom.xml clean test` (`113/113`), `mvn -f backend/pom.xml clean package -DskipTests`, and `git diff --check`.
+
+---
+
+## 2026-12-16 — Phase 4.1.1: Seat Inventory Schema Audit Remediation
+
+- **Fixed Audit Defects in `V1__init_inventory_schema.sql`, `SeatReservation.java`, and `SeatReservationRepository.java`**:
+  - Replaced globally unique `idempotency_key` with nullable `(show_id, idempotency_key)` (`uk_reservation_show_idempotency` + non-blank check constraint and blank-to-null normalization in `SeatReservation.@PrePersist`), preserving `UNIQUE (booking_id)` while allowing multi-show reuse of keys and multiple `ASYNC_EVENT` reservations without HTTP `Idempotency-Key`.
+  - Removed `uk_show_row_col` from `show_seats` so inventory layout constraints match Event Catalog (`uk_show_seat UNIQUE (show_id, seat_number)`), allowing distinct seat numbers to share row/column grid coordinates when configured in Catalog.
+  - Changed `show_seats.active_reservation_id` FK from `ON DELETE SET NULL` to `ON DELETE RESTRICT` to align with `chk_show_seat_hold_state`, and required `booked_at IS NOT NULL` when `status = 'BOOKED'`.
+- **PostgreSQL 16 & H2 Verification**:
+  - Extended `InventoryPostgresMigrationTest` and `InventoryRepositoryFlywayTest` to verify show-scoped idempotency, multiple `NULL` async reservations on the same show, shared row/col seat numbers, `ON DELETE RESTRICT` rejection on active holds, `BOOKED` state constraint enforcement, `RELEASED` item-history retention, and optimistic locking on real PostgreSQL 16.
+
+---
+
+## 2026-12-16 — Phase 4.2: Show Materialization & Inventory Foundation
+
+- **Implemented `ShowCreatedEvent` Ingestion & Authoritative Show Materialization**:
+  - Updated `backend/seat-inventory-service/pom.xml`, `application.yml`, and `application-test.yml` to add `spring-boot-starter-security`, Catalog HTTP client properties (`screenly.catalog.base-url`, connect/read timeouts), and internal identity assertion config (`screenly.internal-auth.*`), plus `spring-kafka-test`, `spring-security-test`, and Testcontainers Kafka test dependencies.
+  - Added atomic `INSERT ... ON CONFLICT DO NOTHING` deduplication/idempotency queries on `ProcessedEventRepository` and `ShowInventoryRepository`, plus deterministic ordered seat lookup (`findAllByShowShowIdOrderByRowLabelAscColumnNumberAscSeatNumberAsc`) on `ShowSeatRepository`.
+  - Implemented `CatalogClient` (`RestClientConfig`, `CatalogShowResponse`, `CatalogSeatTemplateResponse`) to fetch authoritative show metadata (`GET /api/catalog/shows/{showId}`) and screen seat templates (`GET /api/catalog/screens/{screenId}/seats`) outside database transactions, distinguishing non-retryable missing/invalid Catalog payloads (`InvalidCatalogDataException` on `4xx` except `408`/`429`) from retryable transient downstream outages (`DownstreamServiceException` on `408`/`429`/`5xx`/network faults).
+  - Implemented `ShowMaterializationServiceImpl` to cross-validate event fields against Catalog, compute authoritative seat prices (`defaultPrice * priceMultiplier`, scale `2`, `HALF_UP`), skip active seat materialization for `CANCELLED` shows explicitly, and atomically record `processed_events`, `show_inventories`, and `show_seats` in a single `TransactionTemplate` unit of work so failed/partial writes roll back `processed_events`.
+  - Configured `KafkaTopicConfig` (`screenly.catalog.show-created` and `.DLT`), `KafkaConsumerConfig` (`ExponentialBackOff` + `DeadLetterPublishingRecoverer` with `JsonProcessingException` and `IllegalArgumentException` non-retryable), and `ShowCreatedConsumer` (`inventory-group`).
+- **Implemented Public Availability Endpoint & Service Security Boundary**:
+  - Added `ShowSeatAvailabilityResponse`, `SeatAvailabilityResponse`, `InventoryMapper`, `InventoryQueryServiceImpl`, and `PublicInventoryController` serving `GET /api/inventory/shows/{showId}/seats` with summary counts (`totalSeats`, `availableSeats`, `lockedSeats`, `bookedSeats`) and ordered seat rows without exposing JPA entities or reservation lock internals (`lockedByBookingId`, `activeReservation`).
+  - Configured `SecurityConfig`, `InternalAuthConfig`, `GatewayHeaderAuthFilter`, and `GlobalExceptionHandler` so only `GET /api/inventory/shows/**`, `/actuator/health`, and `/actuator/info` are public while all other endpoints fail closed (`401`) unless accompanied by a valid Gateway HMAC-SHA256 `X-Internal-Auth` assertion matching forwarded headers; updated `docs/API_DOCUMENTATION.md`.
+- **Verification**:
+  - Added `CatalogClientTest` (`6` tests), `PublicInventoryControllerTest` (`5` WebMvc/Security tests), and `InventoryShowMaterializationIntegrationTest` (`7` PostgreSQL 16 + Apache Kafka + embedded Catalog HTTP stub integration tests verifying real Kafka delivery, duplicate `eventId` skipping, concurrent duplicate & distinct event races, `CANCELLED` show handling, malformed JSON & missing Catalog `.DLT` routing, transient `503` recovery, invalid seat rejection, mid-TX PostgreSQL trigger rollback safety, public availability JSON contract, and bounded Hibernate SQL query counts).
+  - Verified full reactor suite: `mvn -f backend/pom.xml clean test` (`131/131` passing: `4` `screenly-common`, `12` `api-gateway`, `13` `user-service`, `19` `event-catalog-service`, `59` `booking-service`, `24` `seat-inventory-service`, `0` failures, `0` errors, `0` skipped) and `mvn -f backend/pom.xml clean package -DskipTests`.
+
+---
+
+## 2026-12-16 — Phase 4.2.2: Inventory Integration & Reliability Remediation
+
+- **Distinct Booking-to-Inventory Service Authentication**:
+  - Added `InternalServiceAssertionService` and `SecurityHeaders.HEADER_INTERNAL_SERVICE_AUTH`, `HEADER_INTERNAL_SERVICE_NAME`, and `ROLE_INTERNAL_SERVICE` in `screenly-common`, keeping user-focused `InternalIdentityAssertionService` untouched.
+  - Updated `JwtAuthenticationFilter` (`api-gateway`) to strip `X-Internal-Service-Auth` and `X-Internal-Service` from all external requests.
+  - Added `InternalServiceAuthConfig` and updated `SeatInventoryClient` (`booking-service`) to sign HMAC-SHA256 service assertions over `(serviceName, timestamp, method, canonicalPath)` on all `reserveSeats`, `getReservationStatus`, and `releaseSeatsWithOutcome` calls (supporting both user HTTP requests with optional audit `X-User-Id` and background scheduler/recovery threads without user context).
+  - Updated `seat-inventory-service` `InternalServiceAuthConfig`, `GatewayHeaderAuthFilter`, and `SecurityConfig` so `/api/inventory/reservations/**` requires `ROLE_INTERNAL_SERVICE` while rejecting missing, tampered, expired, mismatched, or user-only assertions (`401`/`403`) and keeping `GET /api/inventory/shows/**` public. Added `SCREENLY_INTERNAL_SERVICE_SECRET` (>= 32 bytes) and `SCREENLY_INTERNAL_SERVICE_MAX_AGE_SECONDS` to `.env.example` and documented private-network/mTLS deployment requirements in `docs/SETUP_GUIDE.md` and `docs/API_DOCUMENTATION.md`.
+- **Catalog `404` Retryability, Cancelled-Show Consistency & Low Hardening**:
+  - Updated `CatalogClient` (`seat-inventory-service`) to treat HTTP `404` as retryable (`DownstreamServiceException`) under Kafka bounded backoff before `.DLT` routing without marking `processed_events`, while keeping `400` / malformed Catalog data non-retryable (`InvalidCatalogDataException`).
+  - Updated `ShowInventoryRepository.upsertCancelled`, `ShowSeatRepository.existsByShowShowId`, `ShowMaterializationServiceImpl.handleCancelledShow`, and `InventoryMapper` so `CANCELLED` shows materialize consistently before or after scheduled materialization, cannot be overwritten by concurrent `SCHEDULED` events, report `availableSeats = 0` with unlocked seats mapped to `UNAVAILABLE`, and enforce `priceMultiplier <= 10.00`.
+- **Verification**:
+  - Expanded tests in `CommonContractsTest`, `JwtAuthenticationFilterTest`, `CatalogAndInventoryClientTest`, `CatalogClientTest`, `PublicInventoryControllerTest`, and `InventoryShowMaterializationIntegrationTest` (including temporary `404` recovery, exhausted `404` `.DLT` payload/header assertions, deterministic Kafka offset check without sleep, concurrent `SCHEDULED` vs `CANCELLED` race, `priceMultiplier` bounds, and service-assertion validation across sync and scheduler paths).
+  - Full reactor verification passed: `mvn -f backend/pom.xml clean test` (`137/137` passing: `5` `screenly-common`, `12` `api-gateway`, `13` `user-service`, `19` `event-catalog-service`, `60` `booking-service`, `28` `seat-inventory-service`, `0` failures, `0` errors, `0` skipped) and `mvn -f backend/pom.xml clean package -DskipTests`.
+
+---
+
+## 2026-12-16 — Phase 4.3: Seat Reservation & Booking Integration
+
+- **Redis Atomic Seat Locks (`seat-inventory-service`)**:
+  - Added `acquire_seat_locks.lua` and `release_seat_locks.lua` paired with `RedisSeatLockService` (`screenly:seat-lock:{showId}:{seatNumber}` -> `bookingId`, `EX ttlSeconds`). Enforces all-or-nothing multi-seat lock acquisition (rejecting on any foreign lock with zero partial locks left behind), same-`bookingId` re-entrant retry idempotency, and owner-checked lock deletion.
+  - Added stale Redis key reconciliation against PostgreSQL: if Redis reports a conflicting `otherBookingId` whose authoritative DB reservation is already `RELEASED` or `EXPIRED`, `SeatReservationServiceImpl` clears the stale key boundedly and retries acquisition; if PostgreSQL rejects/rolls back a hold after Lua acquisition, `RedisSeatLockService` compensates by releasing only `bookingId`'s Redis keys.
+- **Internal Reservation APIs, DB Transactions, Outbox & Expiry Sweeper (`seat-inventory-service`)**:
+  - Added `InternalReservationController` (`/api/inventory/reservations/**`, restricted to `ROLE_INTERNAL_SERVICE`): `POST /api/inventory/reservations` (`201 Created` / `200 OK` replay; `409` on seat conflict, cancelled show, or `Idempotency-Key` payload mismatch), `GET /api/inventory/reservations/{bookingId}` (`200 OK` / `404`), `POST /api/inventory/reservations/{bookingId}/confirm` (`RESERVED -> CONFIRMED`, `LOCKED -> BOOKED`, followed by best-effort Redis cleanup; `409` on expired/released/conflicting holds), and `POST /api/inventory/reservations/{bookingId}/release` (idempotent `200 OK` including already `RELEASED`/`EXPIRED`, `409` on `CONFIRMED`, `404` when absent).
+  - Implemented `SeatReservationTransactionService` & `SeatReservationServiceImpl` with sorted `show_seats` row locking, DB constraint conflict handling (`409`), and short-transaction `InventoryOutboxWriter` + `InventoryOutboxRelay` (`TX1` `FOR UPDATE SKIP LOCKED` + `PROCESSING` lease `90000ms` -> external Kafka send -> `TX2` `PUBLISHED`/retry/`FAILED`, decoupled from `SchedulingConfig` `@EnableScheduling`).
+  - Implemented `SeatReservationExpirationExecutor` & `SeatReservationExpirationScheduler` (`FOR UPDATE SKIP LOCKED` on due `seat_reservations`), atomically releasing DB seats, emitting `SeatsExpiredEvent` via Outbox, and running Lua Redis cleanup outside transactions so expiration/release remain durable even during Redis outages.
+- **Kafka Saga & Payment Confirmation Integration (`seat-inventory-service` + `booking-service`)**:
+  - Updated `KafkaTopicConfig` and added `InventoryBookingConsumer` in `seat-inventory-service` (with idempotent `processed_events` deduplication) to consume `screenly.booking.seat-reservation-requested`, `BookingCancelledEvent`, `BookingExpiredEvent`, and `PaymentFailedEvent`, releasing non-confirmed holds and protecting `CONFIRMED` holds.
+  - Extended `SeatInventoryClient` (`booking-service`) with signed `confirmSeats`, updated `BookingTransactionService` & `BookingSagaConsumer` to handle `PaymentSuccessEvent` (calling `POST /api/inventory/reservations/{bookingId}/confirm` outside DB transactions **before** confirming `Booking` and emitting `BookingConfirmedEvent`, or failing the booking on `409` expiry/rejection) and `PaymentFailedEvent` (cancelling `AWAITING_PAYMENT` bookings with durable `SEAT_RELEASE`), and declared `screenly.payment.success.DLT` and `screenly.payment.failed.DLT`.
+- **Follow-up Explicitly Deferred**:
+  - `event-catalog-service` does not yet emit a `ShowCancelledEvent` to propagate post-materialization `CANCELLED` updates automatically (carried forward as a follow-up item).
+- **Verification**:
+  - Added/extended `RedisSeatLockIntegrationTest` (`2` tests), `InventoryReservationIntegrationTest` (`6` tests), `SeatReservationRedisFailureTest` (`2` tests), `InventoryBookingLiveE2ETest` (`1` live 5-service JVM + PostgreSQL 16 + Redis 7 + Kafka `SYNC_HTTP`/`ASYNC_EVENT`/`Booking`/`PaymentSuccess` E2E test), `CatalogAndInventoryClientTest`, `BookingOutboxAndSagaTest`, and `BookingPostgresKafkaIntegrationTest`.
+  - Verified full 9-module backend test suite: `mvn -f backend/pom.xml clean test` (`150/150` passing: `5` `screenly-common`, `12` `api-gateway`, `13` `user-service`, `19` `event-catalog-service`, `62` `booking-service`, `39` `seat-inventory-service`, `0` failures, `0` errors, `0` skipped), plus `mvn -f backend/pom.xml clean package -DskipTests` and `git diff --check`.
+
+---
+
+## 2026-12-17 — Phase 4.3.2: Payment Confirmation & Reservation Concurrency Remediation
+
+- **Payment Confirmation Split-Brain Fix (`booking-service`)**:
+  - Added Flyway migration `V5__payment_confirmation_recovery.sql` expanding `chk_recovery_task_type` (`PAYMENT_CONFIRM`, `PAYMENT_RECONCILE`) and adding nullable `source_event_id`, `source_event_type`, and `transaction_reference` columns on `booking_recovery_tasks`.
+  - Added `BookingStatus.CONFIRMING_PAYMENT`, portable `BookingRepository.findForUpdateById` (`SELECT ... FOR UPDATE` compatible with PostgreSQL 16 and H2 PostgreSQL mode), and `PaymentConfirmationExecutor`.
+  - Serialized `beginPaymentConfirmation` (TX1), `cancelBooking`, `expireIfEligible`, `markAwaitingPayment`, `markReservationFailed`, and `cancelBookingFromPaymentFailure` on per-booking row locks: once TX1 transitions `AWAITING_PAYMENT`/`PENDING_SEAT_LOCK -> CONFIRMING_PAYMENT` and leases `PAYMENT_CONFIRM`, HTTP cancel fails `409 PAYMENT_CONFIRMATION_IN_PROGRESS` and expiry/reconciliation skip confirmation; if TX2 fails (DB outage / Kafka `.DLT` exhaustion), `BookingRecoveryScheduler` (`PAYMENT_CONFIRM` pass) finishes idempotent confirmation and records `processed_events` so delayed DLT replays remain no-ops. If cancellation/expiration wins first, `beginPaymentConfirmation` creates an observable durable `PAYMENT_RECONCILE` task rather than silently dropping `PaymentSuccessEvent`.
+- **Concurrent Same-`bookingId` Redis Leak Fix & Medium Hardening (`seat-inventory-service`, `booking-service`, `docs/`)**:
+  - Fixed `SeatReservationServiceImpl.reserveSeats` / `tryResolveConcurrentReplay` exception paths so losing concurrent mismatched-seat or mismatched-`Idempotency-Key` requests release only non-persisted Redis locks (`releaseLocksOutsideActiveReservation`) while preserving the winning booking's active Redis locks.
+  - Added `extend_seat_locks_ttl.lua` (`RedisSeatLockService.extendLocksTtlIfOwned`) for two-phase pre-commit Redis TTL (`15`s pre-commit grace extended to full `ttlSeconds` after DB commit) so hard pre-commit process crashes do not block seats for `300s`–`900s`.
+  - Added `SeatsUnavailableException` to populate `SeatsReservationFailedEvent.conflictingSeats` with exact conflicting seats, preserved `RESERVATION_RELEASED` vs `RESERVATION_EXPIRED` vs `RESERVATION_STATE_CONFLICT` in Inventory & `SeatInventoryClient.confirmSeats`, and reconciled `SYNC_HTTP` vs `ASYNC_EVENT` `BookingCreatedEvent` payment-expectation contracts across `docs/ARCHITECTURE.md`, `docs/KAFKA_EVENTS.md`, `docs/DATABASE_DESIGN.md`, and `docs/API_DOCUMENTATION.md`.
+- **Verification**:
+  - Added regression tests covering payment confirmation vs HTTP cancel & expiration races, DB failure after Inventory confirm -> `.DLT` -> scheduler recovery -> replay deduplication, `RESERVATION_EXPIRED` vs `RESERVATION_RELEASED` handling, `PaymentConfirmationExecutor` transient/split-brain metrics, and concurrent same-`bookingId` mismatched-seat / different-`Idempotency-Key` Redis lock cleanup.
+  - Full 9-module backend verification passed: `mvn -f backend/pom.xml clean test` (`154/154` passing: `5` `screenly-common`, `12` `api-gateway`, `13` `user-service`, `19` `event-catalog-service`, `65` `booking-service`, `40` `seat-inventory-service`, `0` failures, `0` errors, `0` skipped), plus `mvn -f backend/pom.xml clean package -DskipTests` and `git diff --check`.
+
+---
+
+## 2026-12-17 — Phase 4.3.3: Independent Remediation & Phase 5 Readiness Audit
+
+- **Audit Result**: Verified `154/154` passing tests, clean packaging, Flyway `V5` backward compatibility, row-locked `PaymentSuccessEvent` / cancellation / expiration serialization, and concurrent same-`bookingId` Redis lock cleanup; approved Phase 5 (`payment-service`) with three tracked follow-ups:
+  - `PAYMENT_CONFIRM` retry exhaustion can leave a booking in `CONFIRMING_PAYMENT`; automated escalation/reconciliation is pending.
+  - Redis pre-commit lock TTL (`15s`) can expire during unusually slow (`>15s`) database commits; PostgreSQL remains authoritative, and a delayed-commit test/hardening is pending.
+  - Phase 5 Payment Service (`payment-service`) must handle out-of-order `BookingCancelledEvent` / `BookingExpiredEvent` and automatic refund reconciliation idempotently.

@@ -37,11 +37,14 @@ import com.screenly.booking.service.impl.BookingRecoveryScheduler;
 import com.screenly.booking.service.impl.BookingServiceImpl;
 import com.screenly.booking.service.impl.BookingStaleLockScheduler;
 import com.screenly.booking.service.impl.BookingTransactionService;
+import com.screenly.booking.service.impl.PaymentConfirmationExecutor;
 import com.screenly.booking.service.impl.SeatReleaseExecutor;
 import com.screenly.common.dto.PageResponse;
 import com.screenly.common.event.EventEnvelope;
 import com.screenly.common.event.KafkaTopics;
 import com.screenly.common.event.payload.BookingCreatedEvent;
+import com.screenly.common.event.payload.PaymentFailedEvent;
+import com.screenly.common.event.payload.PaymentSuccessEvent;
 import com.screenly.common.event.payload.SeatsExpiredEvent;
 import com.screenly.common.event.payload.SeatsReservationFailedEvent;
 import com.screenly.common.event.payload.SeatsReservedEvent;
@@ -99,6 +102,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -145,6 +150,7 @@ class BookingPostgresKafkaIntegrationTest {
         registry.add("screenly.outbox.batch-size", () -> "10");
         registry.add("screenly.outbox.lease-duration-ms", () -> "30000");
         registry.add("screenly.internal-auth.secret", () -> "test-pg-internal-auth-secret-minimum-32-chars!!");
+        registry.add("screenly.internal-service-auth.secret", () -> "test-pg-internal-service-secret-min-32-chars!!");
         registry.add("screenly.booking.max-active-per-user", () -> "3");
     }
 
@@ -177,6 +183,9 @@ class BookingPostgresKafkaIntegrationTest {
 
     @Autowired
     private SeatReleaseExecutor seatReleaseExecutor;
+
+    @Autowired
+    private PaymentConfirmationExecutor paymentConfirmationExecutor;
 
     @Autowired
     private BookingSagaConsumer sagaConsumer;
@@ -1498,6 +1507,325 @@ class BookingPostgresKafkaIntegrationTest {
                 && processedEventRepository.existsByEventId(lateFail.eventId()), Duration.ofSeconds(15));
         assertThat(bookingRepository.findById(confirmed.getId()).orElseThrow().getStatus())
                 .isEqualTo(BookingStatus.CONFIRMED);
+    }
+
+    @Test
+    void paymentSuccessConfirmsOnlyWhenInventoryConfirmsAndPaymentFailureReleases() throws Exception {
+        Booking awaitingConfirm = saveBooking(
+                "SCR-20261216-PAY1",
+                BookingStatus.AWAITING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+        when(seatInventoryClient.confirmSeats(
+                eq(awaitingConfirm.getId()), eq("TXN-OK-1"), eq("confirm-" + awaitingConfirm.getId()), anyString()))
+                .thenReturn(new SeatReservationResponse(
+                        awaitingConfirm.getId(), awaitingConfirm.getShowId(), "CONFIRMED", List.of("A1"), Instant.now().plusSeconds(300)));
+
+        UUID payOkEventId = UUID.randomUUID();
+        kafkaTemplate.send(KafkaTopics.PAYMENT_SUCCESS, awaitingConfirm.getId().toString(),
+                objectMapper.writeValueAsString(new EventEnvelope<>(
+                        payOkEventId, "PaymentSuccessEvent", "corr-pay-ok", Instant.now(), "payment-service",
+                        new PaymentSuccessEvent(UUID.randomUUID(), awaitingConfirm.getId(), awaitingConfirm.getBookingReference(),
+                                awaitingConfirm.getUserId(), awaitingConfirm.getUserEmail(), awaitingConfirm.getTotalAmount(),
+                                "INR", "TXN-OK-1", Instant.now())
+                ))).get(10, TimeUnit.SECONDS);
+
+        awaitCondition(() -> bookingRepository.findById(awaitingConfirm.getId()).orElseThrow().getStatus() == BookingStatus.CONFIRMED,
+                Duration.ofSeconds(15));
+        assertThat(processedEventRepository.existsByEventId(payOkEventId)).isTrue();
+        assertThat(outboxFor(awaitingConfirm.getId()))
+                .anyMatch(e -> "BookingConfirmedEvent".equals(e.getEventType()));
+
+        // PaymentSuccessEvent when Inventory rejects with RESERVATION_EXPIRED -> EXPIRED + PAYMENT_RECONCILE refund audit
+        Booking expiredInventoryBooking = saveBooking(
+                "SCR-20261216-PAY2",
+                BookingStatus.AWAITING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+        when(seatInventoryClient.confirmSeats(
+                eq(expiredInventoryBooking.getId()), eq("TXN-EXP-1"), eq("confirm-" + expiredInventoryBooking.getId()), anyString()))
+                .thenThrow(new ConflictException("RESERVATION_EXPIRED", "Reservation expired in Inventory"));
+
+        UUID payExpiredEventId = UUID.randomUUID();
+        kafkaTemplate.send(KafkaTopics.PAYMENT_SUCCESS, expiredInventoryBooking.getId().toString(),
+                objectMapper.writeValueAsString(new EventEnvelope<>(
+                        payExpiredEventId, "PaymentSuccessEvent", "corr-pay-exp", Instant.now(), "payment-service",
+                        new PaymentSuccessEvent(UUID.randomUUID(), expiredInventoryBooking.getId(), expiredInventoryBooking.getBookingReference(),
+                                expiredInventoryBooking.getUserId(), expiredInventoryBooking.getUserEmail(),
+                                expiredInventoryBooking.getTotalAmount(), "INR", "TXN-EXP-1", Instant.now())
+                ))).get(10, TimeUnit.SECONDS);
+
+        awaitCondition(() -> bookingRepository.findById(expiredInventoryBooking.getId()).orElseThrow().getStatus() == BookingStatus.EXPIRED,
+                Duration.ofSeconds(15));
+        assertThat(outboxFor(expiredInventoryBooking.getId()))
+                .anyMatch(e -> "BookingExpiredEvent".equals(e.getEventType()));
+        assertThat(outboxFor(expiredInventoryBooking.getId()))
+                .noneMatch(e -> "BookingConfirmedEvent".equals(e.getEventType()));
+        assertThat(recoveryTaskRepository.findByBookingIdAndTaskType(expiredInventoryBooking.getId(), RecoveryTaskType.PAYMENT_RECONCILE))
+                .isPresent();
+
+        // PaymentSuccessEvent when Inventory rejects with RESERVATION_RELEASED -> FAILED + BookingCancelledEvent (not EXPIRED)
+        Booking releasedInventoryBooking = saveBooking(
+                "SCR-20261216-PAY2B",
+                BookingStatus.AWAITING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+        when(seatInventoryClient.confirmSeats(
+                eq(releasedInventoryBooking.getId()), eq("TXN-REL-1"), eq("confirm-" + releasedInventoryBooking.getId()), anyString()))
+                .thenThrow(new ConflictException("RESERVATION_RELEASED", "Seats were already released"));
+
+        kafkaTemplate.send(KafkaTopics.PAYMENT_SUCCESS, releasedInventoryBooking.getId().toString(),
+                objectMapper.writeValueAsString(new EventEnvelope<>(
+                        UUID.randomUUID(), "PaymentSuccessEvent", "corr-pay-rel", Instant.now(), "payment-service",
+                        new PaymentSuccessEvent(UUID.randomUUID(), releasedInventoryBooking.getId(), releasedInventoryBooking.getBookingReference(),
+                                releasedInventoryBooking.getUserId(), releasedInventoryBooking.getUserEmail(),
+                                releasedInventoryBooking.getTotalAmount(), "INR", "TXN-REL-1", Instant.now())
+                ))).get(10, TimeUnit.SECONDS);
+
+        awaitCondition(() -> bookingRepository.findById(releasedInventoryBooking.getId()).orElseThrow().getStatus() == BookingStatus.FAILED,
+                Duration.ofSeconds(15));
+        assertThat(outboxFor(releasedInventoryBooking.getId()))
+                .anyMatch(e -> "BookingCancelledEvent".equals(e.getEventType()));
+        assertThat(outboxFor(releasedInventoryBooking.getId()))
+                .noneMatch(e -> "BookingExpiredEvent".equals(e.getEventType()));
+
+        // PaymentFailedEvent cancels booking and executes immediate release
+        Booking payFailBooking = saveBooking(
+                "SCR-20261216-PAY3",
+                BookingStatus.AWAITING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+        when(seatInventoryClient.releaseSeatsWithOutcome(eq(payFailBooking.getId()), anyString(), anyString(), anyString()))
+                .thenReturn(SeatReleaseOutcome.RELEASED);
+
+        UUID payFailEventId = UUID.randomUUID();
+        kafkaTemplate.send(KafkaTopics.PAYMENT_FAILED, payFailBooking.getId().toString(),
+                objectMapper.writeValueAsString(new EventEnvelope<>(
+                        payFailEventId, "PaymentFailedEvent", "corr-pay-fail", Instant.now(), "payment-service",
+                        new PaymentFailedEvent(UUID.randomUUID(), payFailBooking.getId(), payFailBooking.getBookingReference(),
+                                payFailBooking.getUserId(), payFailBooking.getUserEmail(), payFailBooking.getTotalAmount(),
+                                "INR", "Card declined", Instant.now())
+                ))).get(10, TimeUnit.SECONDS);
+
+        awaitCondition(() -> bookingRepository.findById(payFailBooking.getId()).orElseThrow().getStatus() == BookingStatus.CANCELLED,
+                Duration.ofSeconds(15));
+        verify(seatInventoryClient).releaseSeatsWithOutcome(eq(payFailBooking.getId()), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void paymentConfirmationRacesWithHttpCancelAndExpirationWithoutSplitBrain() throws Exception {
+        // 1. Order A: Payment confirmation enters TX1 -> CONFIRMING_PAYMENT first; concurrent HTTP cancel & expiry MUST fail/skip
+        Booking payFirst = saveBooking(
+                "SCR-RACE-PAY-1",
+                BookingStatus.AWAITING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().minusSeconds(30) // Also overdue to verify expiry skips CONFIRMING_PAYMENT
+        );
+        CountDownLatch enteredConfirmHttp = new CountDownLatch(1);
+        CountDownLatch allowConfirmFinish = new CountDownLatch(1);
+
+        when(seatInventoryClient.confirmSeats(
+                eq(payFirst.getId()), eq("TXN-RACE-1"), eq("confirm-" + payFirst.getId()), anyString()))
+                .thenAnswer(inv -> {
+                    enteredConfirmHttp.countDown();
+                    assertThat(allowConfirmFinish.await(15, TimeUnit.SECONDS)).isTrue();
+                    return new SeatReservationResponse(
+                            payFirst.getId(), payFirst.getShowId(), "CONFIRMED", List.of("A1"), Instant.now().plusSeconds(300));
+                });
+
+        EventEnvelope<PaymentSuccessEvent> payFirstEnv = new EventEnvelope<>(
+                UUID.randomUUID(), "PaymentSuccessEvent", "corr-race-1", Instant.now(), "payment-service",
+                new PaymentSuccessEvent(UUID.randomUUID(), payFirst.getId(), payFirst.getBookingReference(),
+                        payFirst.getUserId(), payFirst.getUserEmail(), payFirst.getTotalAmount(),
+                        "INR", "TXN-RACE-1", Instant.now())
+        );
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> consumerFuture = pool.submit(() -> {
+                try {
+                    sagaConsumer.onPaymentSuccess(objectMapper.writeValueAsString(payFirstEnv));
+                } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                }
+            });
+
+            assertThat(enteredConfirmHttp.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(bookingRepository.findById(payFirst.getId()).orElseThrow().getStatus())
+                    .isEqualTo(BookingStatus.CONFIRMING_PAYMENT);
+
+            // HTTP cancel during Inventory confirmation MUST be rejected (409 Conflict), never creating CANCELLED split-brain
+            assertThatThrownBy(() -> bookingService.cancelBooking(
+                    payFirst.getId(), new CancelBookingRequest("Race cancel"), payFirst.getUserId(), false, "corr-cancel"))
+                    .isInstanceOf(ConflictException.class)
+                    .hasMessageContaining("Payment confirmation is currently in progress");
+
+            // Expiration scheduler batch MUST skip CONFIRMING_PAYMENT even though expires_at < NOW
+            assertThat(transactionService.expireOverdueBatch(50)).doesNotContain(payFirst.getId());
+
+            allowConfirmFinish.countDown();
+            consumerFuture.get(15, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        Booking confirmedPayFirst = bookingRepository.findById(payFirst.getId()).orElseThrow();
+        assertThat(confirmedPayFirst.getStatus()).isEqualTo(BookingStatus.CONFIRMED);
+        assertThat(recoveryTaskRepository.findByBookingIdAndTaskType(payFirst.getId(), RecoveryTaskType.PAYMENT_CONFIRM))
+                .get().extracting(BookingRecoveryTask::getStatus).isEqualTo(RecoveryTaskStatus.SUCCEEDED);
+        assertThat(outboxFor(payFirst.getId())).anyMatch(e -> "BookingConfirmedEvent".equals(e.getEventType()));
+
+        // 2. Order B: HTTP cancel wins first -> late PaymentSuccessEvent MUST NOT confirm Inventory and MUST persist PAYMENT_RECONCILE
+        Booking cancelFirst = saveBooking(
+                "SCR-RACE-CAN-2",
+                BookingStatus.AWAITING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+        when(seatInventoryClient.releaseSeatsWithOutcome(eq(cancelFirst.getId()), anyString(), anyString(), anyString()))
+                .thenReturn(SeatReleaseOutcome.RELEASED);
+        when(seatInventoryClient.getReservationStatus(eq(cancelFirst.getId()), anyString()))
+                .thenReturn(new SeatReservationLookupResult(
+                        cancelFirst.getId(), cancelFirst.getShowId(), InventoryReservationStatus.RELEASED, List.of("A1"), null));
+
+        bookingService.cancelBooking(
+                cancelFirst.getId(), new CancelBookingRequest("Cancelled first"), cancelFirst.getUserId(), false, "corr-c2");
+
+        UUID lateCancelPayId = UUID.randomUUID();
+        sagaConsumer.onPaymentSuccess(objectMapper.writeValueAsString(new EventEnvelope<>(
+                lateCancelPayId, "PaymentSuccessEvent", "corr-late-pay-1", Instant.now(), "payment-service",
+                new PaymentSuccessEvent(UUID.randomUUID(), cancelFirst.getId(), cancelFirst.getBookingReference(),
+                        cancelFirst.getUserId(), cancelFirst.getUserEmail(), cancelFirst.getTotalAmount(),
+                        "INR", "TXN-LATE-C", Instant.now())
+        )));
+
+        assertThat(bookingRepository.findById(cancelFirst.getId()).orElseThrow().getStatus())
+                .isEqualTo(BookingStatus.CANCELLED);
+        verify(seatInventoryClient, never())
+                .confirmSeats(eq(cancelFirst.getId()), anyString(), anyString(), anyString());
+        BookingRecoveryTask reconcileCancel = recoveryTaskRepository
+                .findByBookingIdAndTaskType(cancelFirst.getId(), RecoveryTaskType.PAYMENT_RECONCILE)
+                .orElseThrow();
+        assertThat(reconcileCancel.getStatus()).isEqualTo(RecoveryTaskStatus.SUCCEEDED);
+        assertThat(reconcileCancel.getLastError()).contains("TXN-LATE-C");
+
+        // 3. Order C: Expiration scheduler wins first -> late PaymentSuccessEvent MUST NOT confirm Inventory and MUST persist PAYMENT_RECONCILE
+        Booking expireFirst = saveBooking(
+                "SCR-RACE-EXP-3",
+                BookingStatus.AWAITING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().minusSeconds(60)
+        );
+        when(seatInventoryClient.releaseSeatsWithOutcome(eq(expireFirst.getId()), anyString(), anyString(), anyString()))
+                .thenReturn(SeatReleaseOutcome.RELEASED);
+        when(seatInventoryClient.getReservationStatus(eq(expireFirst.getId()), anyString()))
+                .thenReturn(new SeatReservationLookupResult(
+                        expireFirst.getId(), expireFirst.getShowId(), InventoryReservationStatus.EXPIRED, List.of("A1"), null));
+
+        assertThat(transactionService.expireOverdueBatch(50)).contains(expireFirst.getId());
+        sagaConsumer.onPaymentSuccess(objectMapper.writeValueAsString(new EventEnvelope<>(
+                UUID.randomUUID(), "PaymentSuccessEvent", "corr-late-exp-1", Instant.now(), "payment-service",
+                new PaymentSuccessEvent(UUID.randomUUID(), expireFirst.getId(), expireFirst.getBookingReference(),
+                        expireFirst.getUserId(), expireFirst.getUserEmail(), expireFirst.getTotalAmount(),
+                        "INR", "TXN-LATE-E", Instant.now())
+        )));
+
+        assertThat(bookingRepository.findById(expireFirst.getId()).orElseThrow().getStatus())
+                .isEqualTo(BookingStatus.EXPIRED);
+        verify(seatInventoryClient, never())
+                .confirmSeats(eq(expireFirst.getId()), anyString(), anyString(), anyString());
+        BookingRecoveryTask reconcileExp = recoveryTaskRepository
+                .findByBookingIdAndTaskType(expireFirst.getId(), RecoveryTaskType.PAYMENT_RECONCILE)
+                .orElseThrow();
+        assertThat(reconcileExp.getStatus()).isEqualTo(RecoveryTaskStatus.SUCCEEDED);
+        assertThat(reconcileExp.getLastError()).contains("TXN-LATE-E");
+    }
+
+    @Test
+    void paymentConfirmationRecoversAfterDbFailureAndDltAndDeduplicatesReplay() throws Exception {
+        Booking booking = saveBooking(
+                "SCR-PAY-DLT-REC",
+                BookingStatus.AWAITING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+
+        AtomicInteger confirmCalls = new AtomicInteger(0);
+        when(seatInventoryClient.confirmSeats(
+                eq(booking.getId()), eq("TXN-DLT-REC"), eq("confirm-" + booking.getId()), anyString()))
+                .thenAnswer(inv -> {
+                    confirmCalls.incrementAndGet();
+                    return new SeatReservationResponse(
+                            booking.getId(), booking.getShowId(), "CONFIRMED", List.of("B1"), Instant.now().plusSeconds(300));
+                });
+
+        // Inject PostgreSQL trigger failing ONLY the final TX2 UPDATE bookings SET status = 'CONFIRMED'
+        jdbcTemplate.execute("""
+                CREATE OR REPLACE FUNCTION fail_booking_confirm_update() RETURNS TRIGGER AS $$
+                BEGIN
+                    IF NEW.id = '%s'::uuid AND NEW.status = 'CONFIRMED' THEN
+                        RAISE EXCEPTION 'Simulated Booking DB outage after Inventory confirm';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$ LANGUAGE plpgsql
+                """.formatted(booking.getId()));
+        jdbcTemplate.execute("""
+                CREATE TRIGGER trg_fail_booking_confirm_update
+                BEFORE UPDATE ON bookings
+                FOR EACH ROW EXECUTE FUNCTION fail_booking_confirm_update()
+                """);
+
+        UUID payEventId = UUID.randomUUID();
+        String rawEvent = objectMapper.writeValueAsString(new EventEnvelope<>(
+                payEventId, "PaymentSuccessEvent", "corr-dlt-rec", Instant.now(), "payment-service",
+                new PaymentSuccessEvent(UUID.randomUUID(), booking.getId(), booking.getBookingReference(),
+                        booking.getUserId(), booking.getUserEmail(), booking.getTotalAmount(),
+                        "INR", "TXN-DLT-REC", Instant.now())
+        ));
+
+        try {
+            // Exhaust Kafka retries until the message lands in screenly.payment.success.DLT while Inventory already confirmed
+            kafkaTemplate.send(KafkaTopics.PAYMENT_SUCCESS, booking.getId().toString(), rawEvent).get(10, TimeUnit.SECONDS);
+
+            List<String> dltRecords = pollTopic(KafkaTopics.PAYMENT_SUCCESS + KafkaTopics.DLT_SUFFIX, 1);
+            assertThat(dltRecords).containsExactly(rawEvent);
+        } finally {
+            jdbcTemplate.execute("DROP TRIGGER IF EXISTS trg_fail_booking_confirm_update ON bookings");
+            jdbcTemplate.execute("DROP FUNCTION IF EXISTS fail_booking_confirm_update()");
+        }
+
+        // Booking MUST be safely parked in CONFIRMING_PAYMENT (never dropped back to EXPIRED or CANCELLED)
+        assertThat(bookingRepository.findById(booking.getId()).orElseThrow().getStatus())
+                .isEqualTo(BookingStatus.CONFIRMING_PAYMENT);
+        assertThat(processedEventRepository.existsByEventId(payEventId)).isFalse();
+        assertThat(confirmCalls.get()).isGreaterThanOrEqualTo(1);
+
+        // Make durable PAYMENT_CONFIRM task immediately due and execute recovery scheduler cleanly (post-DB-outage)
+        jdbcTemplate.update("UPDATE booking_recovery_tasks SET next_attempt_at = NOW() - INTERVAL '10 seconds' WHERE booking_id = ?",
+                booking.getId());
+        BookingRecoveryScheduler manualScheduler =
+                new BookingRecoveryScheduler(transactionService, seatReleaseExecutor, paymentConfirmationExecutor);
+        manualScheduler.processDueRecoveryTasks();
+
+        Booking recovered = bookingRepository.findById(booking.getId()).orElseThrow();
+        assertThat(recovered.getStatus()).isEqualTo(BookingStatus.CONFIRMED);
+        assertThat(processedEventRepository.existsByEventId(payEventId)).isTrue();
+        assertThat(recoveryTaskRepository.findByBookingIdAndTaskType(booking.getId(), RecoveryTaskType.PAYMENT_CONFIRM))
+                .get().extracting(BookingRecoveryTask::getStatus).isEqualTo(RecoveryTaskStatus.SUCCEEDED);
+        assertThat(outboxFor(booking.getId())).filteredOn(e -> "BookingConfirmedEvent".equals(e.getEventType())).hasSize(1);
+
+        // Replay exact same PaymentSuccessEvent (as if replayed from .DLT after autonomous recovery)
+        int callsBeforeReplay = confirmCalls.get();
+        kafkaTemplate.send(KafkaTopics.PAYMENT_SUCCESS, booking.getId().toString(), rawEvent).get(10, TimeUnit.SECONDS);
+        sagaConsumer.onPaymentSuccess(rawEvent);
+
+        assertThat(confirmCalls.get()).isEqualTo(callsBeforeReplay);
+        assertThat(outboxFor(booking.getId())).filteredOn(e -> "BookingConfirmedEvent".equals(e.getEventType())).hasSize(1);
     }
 
     private BookingRecoveryTask createDueReconcileTask(UUID bookingId, Instant nextAttemptAt) {

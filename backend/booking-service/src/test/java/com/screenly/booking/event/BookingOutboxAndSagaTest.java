@@ -3,8 +3,10 @@ package com.screenly.booking.event;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.screenly.booking.client.InventoryReservationStatus;
 import com.screenly.booking.client.SeatInventoryClient;
 import com.screenly.booking.client.SeatReleaseOutcome;
+import com.screenly.booking.client.SeatReservationLookupResult;
 import com.screenly.booking.entity.OutboxEvent;
 import com.screenly.booking.entity.OutboxStatus;
 import com.screenly.booking.entity.RecoveryTaskStatus;
@@ -15,6 +17,7 @@ import com.screenly.booking.repository.ProcessedEventRepository;
 import com.screenly.booking.service.impl.BookingExpirationScheduler;
 import com.screenly.booking.service.impl.BookingRecoveryScheduler;
 import com.screenly.booking.service.impl.BookingTransactionService;
+import com.screenly.booking.service.impl.PaymentConfirmationExecutor;
 import com.screenly.booking.service.impl.SeatReleaseExecutor;
 import com.screenly.common.event.EventEnvelope;
 import com.screenly.common.event.KafkaTopics;
@@ -87,6 +90,7 @@ class BookingOutboxAndSagaTest {
     private BookingOutboxRelay outboxRelay;
     private BookingSagaConsumer sagaConsumer;
     private SeatReleaseExecutor seatReleaseExecutor;
+    private PaymentConfirmationExecutor paymentConfirmationExecutor;
     private BookingExpirationScheduler expirationScheduler;
     private BookingRecoveryScheduler recoveryScheduler;
 
@@ -107,11 +111,19 @@ class BookingOutboxAndSagaTest {
         ReflectionTestUtils.setField(outboxRelay, "sendTimeoutMs", 3000L);
 
         seatReleaseExecutor = new SeatReleaseExecutor(transactionService, seatInventoryClient, registryProvider);
+        paymentConfirmationExecutor = new PaymentConfirmationExecutor(
+                transactionService, seatInventoryClient, seatReleaseExecutor, registryProvider
+        );
         sagaConsumer = new BookingSagaConsumer(
-                objectMapper, processedEventRepository, transactionService, seatReleaseExecutor, transactionTemplate
+                objectMapper,
+                processedEventRepository,
+                transactionService,
+                seatReleaseExecutor,
+                paymentConfirmationExecutor,
+                transactionTemplate
         );
         expirationScheduler = new BookingExpirationScheduler(transactionService, seatReleaseExecutor);
-        recoveryScheduler = new BookingRecoveryScheduler(transactionService, seatReleaseExecutor);
+        recoveryScheduler = new BookingRecoveryScheduler(transactionService, seatReleaseExecutor, paymentConfirmationExecutor);
     }
 
     @Test
@@ -309,6 +321,44 @@ class BookingOutboxAndSagaTest {
         assertThat(meterRegistry.find("screenly.booking.recovery.failed").tag("reason", "LEASE_EXPIRED").counter().count())
                 .isEqualTo(1.0);
         assertThat(meterRegistry.find("screenly.booking.recovery.failed").tag("reason", "CONFIRMED_CONFLICT").counter().count())
+                .isEqualTo(1.0);
+    }
+
+    @Test
+    void paymentConfirmationExecutorHandlesTransientRetryAndSplitBrainReconciliationMetrics() {
+        when(registryProvider.getIfAvailable()).thenReturn(meterRegistry);
+        Instant lease = Instant.now().truncatedTo(ChronoUnit.MILLIS).plusSeconds(120);
+        UUID confirmBookingId = UUID.randomUUID();
+        UUID reconcileBookingId = UUID.randomUUID();
+        UUID eventId = UUID.randomUUID();
+
+        BookingTransactionService.ClaimedRecoveryTask confirmTask = new BookingTransactionService.ClaimedRecoveryTask(
+                UUID.randomUUID(), confirmBookingId, RecoveryTaskType.PAYMENT_CONFIRM, "pay-confirm-" + confirmBookingId,
+                "Confirm", 0, 6, lease, eventId, "PaymentSuccessEvent", "TXN-503"
+        );
+        doThrow(new DownstreamServiceException("Inventory 503"))
+                .when(seatInventoryClient).confirmSeats(confirmBookingId, "TXN-503", "confirm-" + confirmBookingId, confirmBookingId.toString());
+        when(transactionService.markRecoveryRetryOrExhausted(eq(confirmTask), eq(5000L), eq(120000L), anyString()))
+                .thenReturn(new BookingTransactionService.RecoveryAttemptOutcome(true, RecoveryTaskStatus.PENDING, 1, Instant.now().plusSeconds(5)));
+
+        paymentConfirmationExecutor.executeClaimedConfirmation(confirmTask, confirmBookingId.toString(), false);
+        verify(transactionService).markRecoveryRetryOrExhausted(eq(confirmTask), eq(5000L), eq(120000L), anyString());
+        assertThat(meterRegistry.find("screenly.booking.payment.confirm_retry").tag("stage", "inventory_http").counter().count())
+                .isEqualTo(1.0);
+
+        BookingTransactionService.ClaimedRecoveryTask reconcileTask = new BookingTransactionService.ClaimedRecoveryTask(
+                UUID.randomUUID(), reconcileBookingId, RecoveryTaskType.PAYMENT_RECONCILE, "pay-reconcile-" + reconcileBookingId,
+                "Reconcile", 0, 6, lease, eventId, "PaymentSuccessEvent", "TXN-SPLIT"
+        );
+        SeatReservationLookupResult confirmedLookup = new SeatReservationLookupResult(
+                reconcileBookingId, UUID.randomUUID(), InventoryReservationStatus.CONFIRMED, List.of("A1"), null);
+        when(seatInventoryClient.getReservationStatus(reconcileBookingId, reconcileBookingId.toString()))
+                .thenReturn(confirmedLookup);
+        when(transactionService.applyPaymentReconcileOutcome(reconcileTask, confirmedLookup, reconcileBookingId.toString()))
+                .thenReturn(new BookingTransactionService.PaymentReconcileOutcome(true, false, RecoveryTaskStatus.FAILED));
+
+        paymentConfirmationExecutor.executeClaimedReconciliation(reconcileTask, reconcileBookingId.toString());
+        assertThat(meterRegistry.find("screenly.booking.payment.split_brain").tag("reason", "inventory_confirmed_terminal_booking").counter().count())
                 .isEqualTo(1.0);
     }
 }

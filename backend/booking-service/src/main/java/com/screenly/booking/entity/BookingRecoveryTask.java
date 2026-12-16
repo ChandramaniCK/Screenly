@@ -66,6 +66,15 @@ public class BookingRecoveryTask {
     @Column(name = "last_error", length = 500)
     private String lastError;
 
+    @Column(name = "source_event_id")
+    private UUID sourceEventId;
+
+    @Column(name = "source_event_type", length = 128)
+    private String sourceEventType;
+
+    @Column(name = "transaction_reference", length = 64)
+    private String transactionReference;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 

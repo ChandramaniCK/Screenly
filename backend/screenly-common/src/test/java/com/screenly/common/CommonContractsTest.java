@@ -14,6 +14,7 @@ import com.screenly.common.exception.ResourceNotFoundException;
 import com.screenly.common.exception.TooManyRequestsException;
 import com.screenly.common.security.CorrelationIdUtils;
 import com.screenly.common.security.InternalIdentityAssertionService;
+import com.screenly.common.security.InternalServiceAssertionService;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -163,5 +164,51 @@ class CommonContractsTest {
         assertThat(CorrelationIdUtils.sanitizeOrNull("bad\r\ninjected")).isNull();
         assertThat(CorrelationIdUtils.sanitizeOrNull("a".repeat(129))).isNull();
         assertThat(CorrelationIdUtils.resolveOrGenerate("bad\r\ninjected")).hasSize(36);
+    }
+
+    @Test
+    void internalServiceAssertionShouldEnforceSignatureMethodPathExpiryClockSkewAndSecretLength() {
+        String serviceSecret = "test-service-assertion-secret-min-32-chars!!";
+        Instant fixedNow = Instant.parse("2026-12-16T10:00:00Z");
+        InternalServiceAssertionService signer = new InternalServiceAssertionService(
+                serviceSecret, 60L, 15L, Clock.fixed(fixedNow, ZoneOffset.UTC)
+        );
+
+        String assertion = signer.sign("booking-service", "post", "/api/inventory/reservations");
+        InternalServiceAssertionService.VerifiedService verified =
+                signer.verify(assertion, "POST", "/api/inventory/reservations");
+        assertThat(verified.serviceName()).isEqualTo("booking-service");
+
+        assertThatThrownBy(() -> signer.verify(assertion, "GET", "/api/inventory/reservations"))
+                .isInstanceOf(InternalServiceAssertionService.InvalidServiceAssertionException.class);
+        assertThatThrownBy(() -> signer.verify(assertion, "POST", "/api/inventory/reservations/other"))
+                .isInstanceOf(InternalServiceAssertionService.InvalidServiceAssertionException.class);
+        assertThatThrownBy(() -> signer.verify(assertion + "tamper", "POST", "/api/inventory/reservations"))
+                .isInstanceOf(InternalServiceAssertionService.InvalidServiceAssertionException.class);
+
+        InternalServiceAssertionService expiredVerifier = new InternalServiceAssertionService(
+                serviceSecret, 60L, 15L, Clock.fixed(fixedNow.plusSeconds(61), ZoneOffset.UTC)
+        );
+        assertThatThrownBy(() -> expiredVerifier.verify(assertion, "POST", "/api/inventory/reservations"))
+                .isInstanceOf(InternalServiceAssertionService.InvalidServiceAssertionException.class);
+
+        InternalServiceAssertionService withinSkewSigner = new InternalServiceAssertionService(
+                serviceSecret, 60L, 15L, Clock.fixed(fixedNow.plusSeconds(15), ZoneOffset.UTC)
+        );
+        String skewedAllowed = withinSkewSigner.sign("booking-service", "GET", "/api/inventory/reservations/123");
+        assertThat(signer.verify(skewedAllowed, "GET", "/api/inventory/reservations/123").serviceName())
+                .isEqualTo("booking-service");
+
+        InternalServiceAssertionService beyondSkewSigner = new InternalServiceAssertionService(
+                serviceSecret, 60L, 15L, Clock.fixed(fixedNow.plusSeconds(16), ZoneOffset.UTC)
+        );
+        String skewedRejected = beyondSkewSigner.sign("booking-service", "GET", "/api/inventory/reservations/123");
+        assertThatThrownBy(() -> signer.verify(skewedRejected, "GET", "/api/inventory/reservations/123"))
+                .isInstanceOf(InternalServiceAssertionService.InvalidServiceAssertionException.class);
+
+        assertThatThrownBy(() -> new InternalServiceAssertionService(null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new InternalServiceAssertionService("short-secret-under-32-bytes"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

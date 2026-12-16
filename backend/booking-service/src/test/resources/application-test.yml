@@ -26,3 +26,7 @@ screenly:
   internal-auth:
     secret: test-booking-internal-auth-secret-minimum-32-chars!!
     max-age-seconds: 60
+  internal-service-auth:
+    secret: test-booking-internal-service-secret-min-32-chars!!
+    max-age-seconds: 60
+    service-name: booking-service

@@ -59,6 +59,8 @@ class JwtAuthenticationFilterTest {
                 .header(SecurityHeaders.HEADER_USER_ID, "spoofed-id")
                 .header(SecurityHeaders.HEADER_USER_ROLE, "ADMIN")
                 .header(SecurityHeaders.HEADER_INTERNAL_AUTH, "forged-assertion")
+                .header(SecurityHeaders.HEADER_INTERNAL_SERVICE_AUTH, "forged-service-assertion")
+                .header(SecurityHeaders.HEADER_INTERNAL_SERVICE_NAME, "booking-service")
                 .build();
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
@@ -74,6 +76,8 @@ class JwtAuthenticationFilterTest {
         assertThat(forwarded.get().getRequest().getHeaders().containsKey(SecurityHeaders.HEADER_USER_ID)).isFalse();
         assertThat(forwarded.get().getRequest().getHeaders().containsKey(SecurityHeaders.HEADER_USER_ROLE)).isFalse();
         assertThat(forwarded.get().getRequest().getHeaders().containsKey(SecurityHeaders.HEADER_INTERNAL_AUTH)).isFalse();
+        assertThat(forwarded.get().getRequest().getHeaders().containsKey(SecurityHeaders.HEADER_INTERNAL_SERVICE_AUTH)).isFalse();
+        assertThat(forwarded.get().getRequest().getHeaders().containsKey(SecurityHeaders.HEADER_INTERNAL_SERVICE_NAME)).isFalse();
     }
 
     @Test
@@ -143,6 +147,8 @@ class JwtAuthenticationFilterTest {
                 .header(SecurityHeaders.HEADER_USER_ROLE, "ADMIN")
                 .header(SecurityHeaders.HEADER_USER_EMAIL, "spoofed@evil.dev")
                 .header(SecurityHeaders.HEADER_INTERNAL_AUTH, "spoofed-assertion")
+                .header(SecurityHeaders.HEADER_INTERNAL_SERVICE_AUTH, "spoofed-service-assertion")
+                .header(SecurityHeaders.HEADER_INTERNAL_SERVICE_NAME, "booking-service")
                 .build();
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
@@ -159,6 +165,8 @@ class JwtAuthenticationFilterTest {
         assertThat(outHeaders.getFirst(SecurityHeaders.HEADER_USER_ROLE)).isEqualTo("USER");
 
         String signed = outHeaders.getFirst(SecurityHeaders.HEADER_INTERNAL_AUTH);
+        assertThat(outHeaders.containsKey(SecurityHeaders.HEADER_INTERNAL_SERVICE_AUTH)).isFalse();
+        assertThat(outHeaders.containsKey(SecurityHeaders.HEADER_INTERNAL_SERVICE_NAME)).isFalse();
         assertThat(signed).isNotBlank().isNotEqualTo("spoofed-assertion");
         InternalIdentityAssertionService.VerifiedIdentity verified =
                 assertionService.verify(signed, "POST", "/api/bookings");

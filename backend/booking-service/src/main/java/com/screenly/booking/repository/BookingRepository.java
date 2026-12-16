@@ -20,6 +20,9 @@ public interface BookingRepository extends JpaRepository<Booking, UUID> {
     @EntityGraph(attributePaths = {"seats"})
     Optional<Booking> findWithSeatsById(UUID id);
 
+    @Query(value = "SELECT * FROM bookings WHERE id = :id FOR UPDATE", nativeQuery = true)
+    Optional<Booking> findForUpdateById(@Param("id") UUID id);
+
     @EntityGraph(attributePaths = {"seats"})
     Optional<Booking> findWithSeatsByIdAndUserId(UUID id, UUID userId);
 

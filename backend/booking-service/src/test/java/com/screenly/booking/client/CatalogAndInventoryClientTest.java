@@ -4,12 +4,16 @@ import com.screenly.booking.exception.DownstreamServiceException;
 import com.screenly.common.exception.BadRequestException;
 import com.screenly.common.exception.ConflictException;
 import com.screenly.common.exception.ResourceNotFoundException;
+import com.screenly.common.security.InternalServiceAssertionService;
 import com.screenly.common.security.SecurityHeaders;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
@@ -34,16 +38,25 @@ class CatalogAndInventoryClientTest {
     private MockRestServiceServer inventoryServer;
     private CatalogClient catalogClient;
     private SeatInventoryClient seatInventoryClient;
+    private InternalServiceAssertionService serviceAssertionService;
 
     @BeforeEach
     void setUp() {
+        SecurityContextHolder.clearContext();
+        serviceAssertionService = new InternalServiceAssertionService("test-booking-internal-service-secret-min-32-chars!!");
+
         RestClient.Builder catalogBuilder = RestClient.builder().baseUrl("http://localhost:8082");
         catalogServer = MockRestServiceServer.bindTo(catalogBuilder).build();
         catalogClient = new CatalogClient(catalogBuilder.build());
 
         RestClient.Builder inventoryBuilder = RestClient.builder().baseUrl("http://localhost:8084");
         inventoryServer = MockRestServiceServer.bindTo(inventoryBuilder).build();
-        seatInventoryClient = new SeatInventoryClient(inventoryBuilder.build());
+        seatInventoryClient = new SeatInventoryClient(inventoryBuilder.build(), serviceAssertionService, "booking-service");
+    }
+
+    @AfterEach
+    void tearDown() {
+        SecurityContextHolder.clearContext();
     }
 
     @Test
@@ -393,8 +406,128 @@ class CatalogAndInventoryClientTest {
         // Compatibility void method preserves behavior
         inventoryServer.expect(requestTo(releaseUri))
                 .andExpect(header("Idempotency-Key", "cancel-" + bookingId))
+                .andExpect(header(SecurityHeaders.HEADER_INTERNAL_SERVICE_NAME, "booking-service"))
+                .andExpect(request -> {
+                    String assertion = request.getHeaders().getFirst(SecurityHeaders.HEADER_INTERNAL_SERVICE_AUTH);
+                    assertThat(serviceAssertionService.verify(assertion, "POST", "/api/inventory/reservations/" + bookingId + "/release")
+                            .serviceName()).isEqualTo("booking-service");
+                    assertThat(request.getHeaders().containsKey(SecurityHeaders.HEADER_USER_ID)).isFalse();
+                })
                 .andRespond(withSuccess("{\"success\":true}", MediaType.APPLICATION_JSON));
         seatInventoryClient.releaseSeats(bookingId, "Cancel", "cancel-" + bookingId, "corr-rel");
+        inventoryServer.verify();
+    }
+
+    @Test
+    void seatInventoryClientShouldSignServiceAssertionsForBothRequestScopedAndSchedulerCalls() {
+        UUID bookingId = UUID.randomUUID();
+        UUID showId = UUID.randomUUID();
+        UUID userId = UUID.randomUUID();
+
+        // 1. Authenticated synchronous request preserves audit X-User-Id alongside valid service assertion
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(userId.toString(), null, List.of())
+        );
+        inventoryServer.expect(requestTo("http://localhost:8084/api/inventory/reservations"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header(SecurityHeaders.HEADER_INTERNAL_SERVICE_NAME, "booking-service"))
+                .andExpect(header(SecurityHeaders.HEADER_USER_ID, userId.toString()))
+                .andExpect(request -> {
+                    String signed = request.getHeaders().getFirst(SecurityHeaders.HEADER_INTERNAL_SERVICE_AUTH);
+                    assertThat(serviceAssertionService.verify(signed, "POST", "/api/inventory/reservations").serviceName())
+                            .isEqualTo("booking-service");
+                })
+                .andRespond(withSuccess("""
+                        {"success":true,"data":{"bookingId":"%s","showId":"%s","status":"RESERVED","reservedSeats":["A1"],"lockExpiresAt":"2026-12-16T12:00:00Z"}}
+                        """.formatted(bookingId, showId), MediaType.APPLICATION_JSON));
+
+        seatInventoryClient.reserveSeats(
+                new SeatReservationRequest(bookingId, showId, List.of("A1"), 300),
+                bookingId.toString(),
+                "corr-sync"
+        );
+        inventoryServer.verify();
+        inventoryServer.reset();
+
+        // 2. Background scheduler call (no SecurityContext) signs service assertion without fabricating user headers
+        SecurityContextHolder.clearContext();
+        inventoryServer.expect(requestTo("http://localhost:8084/api/inventory/reservations/" + bookingId))
+                .andExpect(method(HttpMethod.GET))
+                .andExpect(header(SecurityHeaders.HEADER_INTERNAL_SERVICE_NAME, "booking-service"))
+                .andExpect(request -> {
+                    assertThat(request.getHeaders().containsKey(SecurityHeaders.HEADER_USER_ID)).isFalse();
+                    String signed = request.getHeaders().getFirst(SecurityHeaders.HEADER_INTERNAL_SERVICE_AUTH);
+                    assertThat(serviceAssertionService.verify(signed, "GET", "/api/inventory/reservations/" + bookingId).serviceName())
+                            .isEqualTo("booking-service");
+                })
+                .andRespond(withSuccess("""
+                        {"success":true,"data":{"bookingId":"%s","showId":"%s","status":"RESERVED","reservedSeats":["A1"],"lockExpiresAt":"2026-12-16T12:00:00Z"}}
+                        """.formatted(bookingId, showId), MediaType.APPLICATION_JSON));
+
+        seatInventoryClient.getReservationStatus(bookingId, "corr-sched");
+        inventoryServer.verify();
+    }
+
+    @Test
+    void confirmSeatsShouldSignServiceAssertionHandleConfirmed409404400AndTransientErrors() {
+        UUID bookingId = UUID.randomUUID();
+        UUID showId = UUID.randomUUID();
+        String confirmUri = "http://localhost:8084/api/inventory/reservations/" + bookingId + "/confirm";
+
+        inventoryServer.expect(requestTo(confirmUri))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header("Idempotency-Key", "confirm-" + bookingId))
+                .andExpect(header(SecurityHeaders.HEADER_INTERNAL_SERVICE_NAME, "booking-service"))
+                .andExpect(request -> {
+                    String signed = request.getHeaders().getFirst(SecurityHeaders.HEADER_INTERNAL_SERVICE_AUTH);
+                    assertThat(serviceAssertionService.verify(
+                            signed, "POST", "/api/inventory/reservations/" + bookingId + "/confirm")
+                            .serviceName()).isEqualTo("booking-service");
+                })
+                .andRespond(withSuccess("""
+                        {"success":true,"data":{"bookingId":"%s","showId":"%s","status":"CONFIRMED","reservedSeats":["A1"],"lockExpiresAt":"2026-12-16T12:00:00Z"}}
+                        """.formatted(bookingId, showId), MediaType.APPLICATION_JSON));
+
+        SeatReservationResponse confirmed = seatInventoryClient.confirmSeats(
+                bookingId, "TXN-123", "confirm-" + bookingId, "corr-conf");
+        assertThat(confirmed.status()).isEqualTo("CONFIRMED");
+        inventoryServer.verify();
+        inventoryServer.reset();
+
+        // 409 Conflict -> preserves specific errorCode (RESERVATION_EXPIRED vs RESERVATION_RELEASED)
+        inventoryServer.expect(requestTo(confirmUri))
+                .andRespond(withStatus(HttpStatus.CONFLICT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"errorCode\":\"RESERVATION_EXPIRED\",\"message\":\"Expired\"}"));
+        assertThatThrownBy(() -> seatInventoryClient.confirmSeats(bookingId, "TXN-123", "k", "c"))
+                .isInstanceOf(ConflictException.class)
+                .satisfies(ex -> assertThat(((ConflictException) ex).getErrorCode()).isEqualTo("RESERVATION_EXPIRED"));
+        inventoryServer.verify();
+        inventoryServer.reset();
+
+        inventoryServer.expect(requestTo(confirmUri))
+                .andRespond(withStatus(HttpStatus.CONFLICT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"errorCode\":\"RESERVATION_RELEASED\",\"message\":\"Released\"}"));
+        assertThatThrownBy(() -> seatInventoryClient.confirmSeats(bookingId, "TXN-123", "k", "c"))
+                .isInstanceOf(ConflictException.class)
+                .satisfies(ex -> assertThat(((ConflictException) ex).getErrorCode()).isEqualTo("RESERVATION_RELEASED"));
+        inventoryServer.verify();
+        inventoryServer.reset();
+
+        // 404 Not Found
+        inventoryServer.expect(requestTo(confirmUri))
+                .andRespond(withStatus(HttpStatus.NOT_FOUND));
+        assertThatThrownBy(() -> seatInventoryClient.confirmSeats(bookingId, "TXN-123", "k", "c"))
+                .isInstanceOf(ResourceNotFoundException.class);
+        inventoryServer.verify();
+        inventoryServer.reset();
+
+        // 503 -> retryable DownstreamServiceException
+        inventoryServer.expect(requestTo(confirmUri))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+        assertThatThrownBy(() -> seatInventoryClient.confirmSeats(bookingId, "TXN-123", "k", "c"))
+                .isInstanceOf(DownstreamServiceException.class);
         inventoryServer.verify();
     }
 }

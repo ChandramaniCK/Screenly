@@ -21,7 +21,8 @@ Spring Boot processes launched via Maven do **not** automatically read `.env` fi
 2. Open the root `.env` file (which is Git-ignored) and fill in your local values for the required secrets:
    - `DB_PASSWORD` — PostgreSQL password for user `DB_USER` (default `screenly`)
    - `SCREENLY_JWT_SECRET` — HMAC-SHA256 signing secret (minimum 32 characters, shared by `user-service` and `api-gateway`)
-   - `SCREENLY_INTERNAL_AUTH_SECRET` — HMAC-SHA256 internal identity assertion secret (minimum 32 characters, shared by `api-gateway` and `booking-service` so downstream services reject forged or direct requests lacking a Gateway signature)
+   - `SCREENLY_INTERNAL_AUTH_SECRET` — HMAC-SHA256 internal user identity assertion secret (minimum 32 characters, shared by `api-gateway`, `booking-service`, and `seat-inventory-service` so downstream services reject forged or direct requests lacking a Gateway signature)
+   - `SCREENLY_INTERNAL_SERVICE_SECRET` — Distinct HMAC-SHA256 service-to-service assertion secret (minimum 32 bytes, shared by `booking-service` and `seat-inventory-service` so internal reservation APIs and background schedulers authenticate without fabricating end-user identities)
    - `SCREENLY_ADMIN_PASSWORD` — Password used by `user-service` to seed the initial `ADMIN` account when `SCREENLY_ADMIN_SEED_ENABLED=true`
    - `SCREENLY_ADMIN_EMAIL` — Admin account email (default `admin@screenly.dev`)
 
@@ -75,23 +76,28 @@ Recommended local service startup order (after infrastructure containers report 
    ```cmd
    mvn -f backend/pom.xml -pl event-catalog-service spring-boot:run
    ```
-3. `booking-service` (`8083`) — bookings, outbox, Kafka Saga consumers & recovery schedulers:
+3. `seat-inventory-service` (`8084`) — show inventory materialization, Redis Lua seat locks, internal reservation APIs & expiration sweeper:
+   ```cmd
+   mvn -f backend/pom.xml -pl seat-inventory-service spring-boot:run
+   ```
+4. `booking-service` (`8083`) — bookings, outbox, Kafka Saga consumers & recovery schedulers:
    ```cmd
    mvn -f backend/pom.xml -pl booking-service spring-boot:run
    ```
-4. `api-gateway` (`8080`) — external entry point (start after downstream services are up):
+5. `api-gateway` (`8080`) — external entry point (start after downstream services are up):
    ```cmd
    mvn -f backend/pom.xml -pl api-gateway spring-boot:run
    ```
 
-> `seat-inventory-service` (`8084`), `payment-service` (`8085`), `notification-service` (`8086`), and `frontend` remain planned for Phases 4–7 and are not runnable yet.
+> `payment-service` (`8085`), `notification-service` (`8086`), and `frontend` remain planned for Phases 5–7 and are not runnable yet.
 
 ### Optional Service & Integration Test Overrides
-- `booking-service` reads `CATALOG_SERVICE_HOST` (`localhost`), `CATALOG_SERVICE_PORT` (`8082`), `INVENTORY_SERVICE_HOST` (`localhost`), `INVENTORY_SERVICE_PORT` (`8084`), `INVENTORY_RESERVATION_MODE` (`SYNC_HTTP` or `ASYNC_EVENT`), `SCREENLY_MAX_ACTIVE_BOOKINGS_PER_USER` (`3`), `SCREENLY_INTERNAL_AUTH_MAX_AGE_SECONDS` (`60`), and `SCREENLY_SCHEDULING_ENABLED` (`true`).
+- `booking-service` reads `CATALOG_SERVICE_HOST` (`localhost`), `CATALOG_SERVICE_PORT` (`8082`), `INVENTORY_SERVICE_HOST` (`localhost`), `INVENTORY_SERVICE_PORT` (`8084`), `INVENTORY_RESERVATION_MODE` (`SYNC_HTTP` or `ASYNC_EVENT`), `SCREENLY_MAX_ACTIVE_BOOKINGS_PER_USER` (`3`), `SCREENLY_INTERNAL_AUTH_MAX_AGE_SECONDS` (`60`), `SCREENLY_INTERNAL_SERVICE_MAX_AGE_SECONDS` (`60`), and `SCREENLY_SCHEDULING_ENABLED` (`true`).
 - Outside the `test` profile, services fail closed if required secrets are missing or too short:
   - `DB_PASSWORD` is required by `docker-compose.yml` (`:?`) and all persistent services.
   - `SCREENLY_JWT_SECRET` (minimum 32 bytes for HS256) is required by `user-service` and `api-gateway`.
-  - `SCREENLY_INTERNAL_AUTH_SECRET` (minimum 32 bytes) is required by `api-gateway` and `booking-service`.
+  - `SCREENLY_INTERNAL_AUTH_SECRET` (minimum 32 bytes) is required by `api-gateway`, `booking-service`, and `seat-inventory-service`.
+  - `SCREENLY_INTERNAL_SERVICE_SECRET` (minimum 32 bytes) is required by `booking-service` and `seat-inventory-service`. Production deployments must pair internal HMAC assertions with private-network isolation and/or mTLS between internal services because assertions remain valid for their short replay window (`60s` + `15s` clock skew).
   - `SCREENLY_ADMIN_PASSWORD` is referenced directly in `user-service/src/main/resources/application.yml` (`${SCREENLY_ADMIN_PASSWORD}`), so it must be set in the environment even when `SCREENLY_ADMIN_SEED_ENABLED=false`.
 - Running `booking-service` E2E tests in isolation (`mvn -f backend/pom.xml -pl booking-service test`) requires compiled sibling modules and `target/runtime-classpath.txt` files first (`mvn -f backend/pom.xml test-compile` or `mvn -f backend/pom.xml clean test`).
 - Testcontainers integration tests in `booking-service` include `src/test/resources/docker-java.properties` (`api.version=1.44`) for Docker Desktop Engine 29+ compatibility; Docker Desktop must be running when executing `mvn -f backend/pom.xml clean test`.

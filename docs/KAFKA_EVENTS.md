@@ -19,21 +19,21 @@ Every Kafka message uses `com.screenly.common.event.EventEnvelope<T>`:
 
 ## 2. Topic Catalog, Producers, Consumers & DLTs
 
-`booking-service` (`KafkaTopicConfig`) and `event-catalog-service` (`KafkaTopicConfig`) explicitly provision their owned topics and `.DLT` topics with `3` partitions and replication factor `1`. Topics marked Phase 4–6 are defined in `KafkaTopics` (`screenly-common`) and await producer/consumer implementation.
+`booking-service` (`KafkaTopicConfig`), `event-catalog-service` (`KafkaTopicConfig`), and `seat-inventory-service` (`KafkaTopicConfig`) explicitly provision their owned topics and `.DLT` topics with `3` partitions and replication factor `1`. Topics marked Phase 5–6 are defined in `KafkaTopics` (`screenly-common`) and await Payment/Notification service implementation.
 
 | Topic Name | Partition Key | Producer | Consumers (Group IDs) | Dead Letter Topic | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `screenly.catalog.show-created` | `showId` | `event-catalog-service` | `seat-inventory-service` (`inventory-group`) | `screenly.catalog.show-created.DLT` | Producer live; consumer Phase 4 |
-| `screenly.booking.seat-reservation-requested` | `bookingId` | `booking-service` (`ASYNC_EVENT` mode only) | `seat-inventory-service` (`inventory-group`) | `screenly.booking.seat-reservation-requested.DLT` | Producer live; consumer Phase 4 |
-| `screenly.booking.created` | `bookingId` | `booking-service` (lifecycle/analytics event on entering `AWAITING_PAYMENT`) | Notification / Analytics consumers | `screenly.booking.created.DLT` | Producer live; consumer Phase 6+ |
-| `screenly.inventory.seats-reserved` | `bookingId` | `seat-inventory-service` | `booking-service` (`booking-group`), `payment-service` (`payment-group`) | `screenly.inventory.seats-reserved.DLT` | `booking-service` consumer live; producer Phase 4 |
-| `screenly.inventory.seats-reservation-failed` | `bookingId` | `seat-inventory-service` | `booking-service` (`booking-group`) | `screenly.inventory.seats-reservation-failed.DLT` | `booking-service` consumer live; producer Phase 4 |
-| `screenly.inventory.seats-expired` | `bookingId` | `seat-inventory-service` | `booking-service` (`booking-group`), `payment-service` (`payment-group`) | `screenly.inventory.seats-expired.DLT` | `booking-service` consumer live; producer Phase 4 |
-| `screenly.payment.success` | `bookingId` | `payment-service` | `seat-inventory-service` (`inventory-group`), `booking-service` (`booking-group`) | `screenly.payment.success.DLT` | Planned (Phase 5) |
-| `screenly.payment.failed` | `bookingId` | `payment-service` | `seat-inventory-service` (`inventory-group`), `booking-service` (`booking-group`), `notification-service` (`notification-group`) | `screenly.payment.failed.DLT` | Planned (Phase 5) |
-| `screenly.booking.confirmed` | `bookingId` | `booking-service` | `notification-service` (`notification-group`) | `screenly.booking.confirmed.DLT` | Outbox writer ready; trigger Phase 5 |
-| `screenly.booking.cancelled` | `bookingId` | `booking-service` | `seat-inventory-service` (`inventory-group`), `payment-service` (`payment-group`), `notification-service` (`notification-group`) | `screenly.booking.cancelled.DLT` | Producer live; consumers Phases 4–6 |
-| `screenly.booking.expired` | `bookingId` | `booking-service` | `seat-inventory-service` (`inventory-group`), `notification-service` (`notification-group`) | `screenly.booking.expired.DLT` | Producer live; consumers Phases 4–6 |
+| `screenly.catalog.show-created` | `showId` | `event-catalog-service` | `seat-inventory-service` (`inventory-group`) | `screenly.catalog.show-created.DLT` | Live end-to-end |
+| `screenly.booking.seat-reservation-requested` | `bookingId` | `booking-service` (`ASYNC_EVENT` mode only) | `seat-inventory-service` (`inventory-group`) | `screenly.booking.seat-reservation-requested.DLT` | Live end-to-end |
+| `screenly.booking.created` | `bookingId` | `booking-service` (uniform payment-window & lifecycle event across both `SYNC_HTTP` and `ASYNC_EVENT` upon entering `AWAITING_PAYMENT`) | `payment-service` (`payment-group` primary `payment_expectations` source), Notification / Analytics consumers | `screenly.booking.created.DLT` | Producer live; Phase 5–6 consumers pending |
+| `screenly.inventory.seats-reserved` | `bookingId` | `seat-inventory-service` (`ASYNC_EVENT` mode) | `booking-service` (`booking-group`), optional `payment-service` (`payment-group`) | `screenly.inventory.seats-reserved.DLT` | Live (`booking-service` + `seat-inventory-service` `ASYNC_EVENT`); `payment-service` Phase 5 |
+| `screenly.inventory.seats-reservation-failed` | `bookingId` | `seat-inventory-service` | `booking-service` (`booking-group`) | `screenly.inventory.seats-reservation-failed.DLT` | Live end-to-end |
+| `screenly.inventory.seats-expired` | `bookingId` | `seat-inventory-service` | `booking-service` (`booking-group`), `payment-service` (`payment-group`) | `screenly.inventory.seats-expired.DLT` | Live (`booking-service` + `seat-inventory-service`); `payment-service` Phase 5 |
+| `screenly.payment.success` | `bookingId` | `payment-service` *(Phase 5)* | `booking-service` (`booking-group`) -> `CONFIRMING_PAYMENT` + Inventory confirm + `PAYMENT_CONFIRM`/`PAYMENT_RECONCILE` | `screenly.payment.success.DLT` | `booking-service` consumer + `.DLT` live; producer Phase 5 |
+| `screenly.payment.failed` | `bookingId` | `payment-service` *(Phase 5)* | `seat-inventory-service` (`inventory-group`), `booking-service` (`booking-group`), `notification-service` (`notification-group`) | `screenly.payment.failed.DLT` | `booking-service` + `seat-inventory-service` consumers live; producer Phase 5 |
+| `screenly.booking.confirmed` | `bookingId` | `booking-service` | `notification-service` (`notification-group`) | `screenly.booking.confirmed.DLT` | Producer live on payment confirmation; consumer Phase 6 |
+| `screenly.booking.cancelled` | `bookingId` | `booking-service` | `seat-inventory-service` (`inventory-group`), `payment-service` (`payment-group`), `notification-service` (`notification-group`) | `screenly.booking.cancelled.DLT` | Live (`booking-service` + `seat-inventory-service`); Phases 5–6 pending |
+| `screenly.booking.expired` | `bookingId` | `booking-service` | `seat-inventory-service` (`inventory-group`), `notification-service` (`notification-group`) | `screenly.booking.expired.DLT` | Live (`booking-service` + `seat-inventory-service`); Phase 6 pending |
 
 ---
 
@@ -69,7 +69,7 @@ User ─► POST /api/bookings ─► Booking DB (PENDING_SEAT_LOCK)
 ASYNC_EVENT:
 User ─► POST /api/bookings ─► Booking DB (PENDING_SEAT_LOCK) + Outbox(SeatReservationRequestedEvent)
                                   │
-                                  ▼ (Phase 4 SeatInventory consumer + Outbox)
+                                  ▼ (SeatInventory consumer + Outbox)
                             SeatsReservedEvent
                                   │
                                   ▼
@@ -77,16 +77,18 @@ User ─► POST /api/bookings ─► Booking DB (PENDING_SEAT_LOCK) + Outbox(Se
 
 Downstream Payment & Notification (Phases 5–6):
 User ─► POST /api/payments ─► Payment DB (SUCCESS) + Outbox(PaymentSuccessEvent)
-                                  ├──► SeatInventory (BOOKED)
-                                  └──► Booking (CONFIRMED) + Outbox(BookingConfirmedEvent)
-                                           └──► Notification (Generate Ticket + Send SMTP Email)
+                                  │
+                                  ▼
+                            BookingSagaConsumer ─► POST /api/inventory/reservations/{id}/confirm (BOOKED)
+                                                └─► Booking (CONFIRMED) + Outbox(BookingConfirmedEvent)
+                                                     └─► Notification (Generate Ticket + Send SMTP Email)
 ```
 
 ### Compensating Flows
 - **Seat Unavailable**: `SYNC_HTTP` `409` → `Booking(FAILED)` (zero outbox reservation events); `ASYNC_EVENT` `SeatsReservationFailedEvent` → `Booking(FAILED)`.
 - **Ambiguous Timeout / Late Reservation**: Timeout on `SYNC_HTTP` marks `FAILED` + durable `SEAT_RELEASE` task; late `SeatsReservedEvent` on `CANCELLED`/`EXPIRED`/`FAILED` triggers durable `SEAT_RELEASE` HTTP compensation.
-- **Payment Failed *(Phase 5)***: `PaymentFailedEvent` → `SeatInventory(Release DB LOCKED → AVAILABLE & Delete Redis keys)` + `Booking(CANCELLED)` + `Notification(Failure Email)`.
-- **5-Minute Timeout Expiration**: `BookingExpirationScheduler` or `SeatsExpiredEvent` → `Booking(EXPIRED)` + `Outbox(BookingExpiredEvent)` + durable `SEAT_RELEASE`.
+- **Payment Failed *(Phase 5)***: `PaymentFailedEvent` → `SeatInventory(Release DB LOCKED → AVAILABLE & Delete Redis keys)` + `Booking(CANCELLED + durable SEAT_RELEASE)` + `Notification(Failure Email)`.
+- **5-Minute Timeout Expiration**: `SeatReservationExpirationScheduler` emits `SeatsExpiredEvent`, `BookingExpirationScheduler` emits `BookingExpiredEvent` + durable `SEAT_RELEASE`; both converge idempotently and never release `CONFIRMED` holds.
 
 ---
 

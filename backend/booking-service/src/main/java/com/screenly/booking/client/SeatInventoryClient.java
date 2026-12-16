@@ -1,17 +1,23 @@
 package com.screenly.booking.client;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.screenly.booking.exception.DownstreamServiceException;
 import com.screenly.common.dto.ApiResponse;
 import com.screenly.common.exception.BadRequestException;
 import com.screenly.common.exception.ConflictException;
 import com.screenly.common.exception.ResourceNotFoundException;
+import com.screenly.common.security.InternalServiceAssertionService;
 import com.screenly.common.security.SecurityHeaders;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.HttpServerErrorException;
@@ -31,6 +37,7 @@ import java.util.UUID;
 @Component
 public class SeatInventoryClient {
 
+    private static final ObjectMapper ERROR_BODY_MAPPER = new ObjectMapper();
     private static final String HEADER_IDEMPOTENCY_KEY = "Idempotency-Key";
     private static final ParameterizedTypeReference<ApiResponse<SeatReservationResponse>> RESERVATION_RESPONSE_TYPE =
             new ParameterizedTypeReference<>() {};
@@ -38,9 +45,17 @@ public class SeatInventoryClient {
             new ParameterizedTypeReference<>() {};
 
     private final RestClient inventoryRestClient;
+    private final InternalServiceAssertionService serviceAssertionService;
+    private final String serviceName;
 
-    public SeatInventoryClient(@Qualifier("inventoryRestClient") RestClient inventoryRestClient) {
+    public SeatInventoryClient(
+            @Qualifier("inventoryRestClient") RestClient inventoryRestClient,
+            InternalServiceAssertionService serviceAssertionService,
+            @Value("${screenly.internal-service-auth.service-name:booking-service}") String serviceName
+    ) {
         this.inventoryRestClient = inventoryRestClient;
+        this.serviceAssertionService = serviceAssertionService;
+        this.serviceName = InternalServiceAssertionService.normalizeServiceName(serviceName);
     }
 
     public SeatReservationResponse reserveSeats(
@@ -53,7 +68,7 @@ public class SeatInventoryClient {
             ApiResponse<SeatReservationResponse> response = inventoryRestClient.post()
                     .uri("/api/inventory/reservations")
                     .contentType(MediaType.APPLICATION_JSON)
-                    .headers(headers -> applyHeaders(headers, idempotencyKey, correlationId))
+                    .headers(headers -> applyHeaders(headers, "POST", "/api/inventory/reservations", idempotencyKey, correlationId))
                     .body(request)
                     .retrieve()
                     .body(RESERVATION_RESPONSE_TYPE);
@@ -98,10 +113,11 @@ public class SeatInventoryClient {
         if (bookingId == null) {
             throw new BadRequestException("INVALID_BOOKING_ID", "Booking ID is required for reservation lookup");
         }
+        String canonicalPath = "/api/inventory/reservations/" + bookingId;
         try {
             ApiResponse<SeatReservationResponse> response = inventoryRestClient.get()
                     .uri("/api/inventory/reservations/{bookingId}", bookingId)
-                    .headers(headers -> applyHeaders(headers, null, correlationId))
+                    .headers(headers -> applyHeaders(headers, "GET", canonicalPath, null, correlationId))
                     .retrieve()
                     .body(RESERVATION_RESPONSE_TYPE);
 
@@ -162,11 +178,12 @@ public class SeatInventoryClient {
         if (bookingId == null) {
             throw new BadRequestException("INVALID_BOOKING_ID", "Booking ID is required for seat release");
         }
+        String canonicalPath = "/api/inventory/reservations/" + bookingId + "/release";
         try {
             ApiResponse<Void> response = inventoryRestClient.post()
                     .uri("/api/inventory/reservations/{bookingId}/release", bookingId)
                     .contentType(MediaType.APPLICATION_JSON)
-                    .headers(headers -> applyHeaders(headers, idempotencyKey, correlationId))
+                    .headers(headers -> applyHeaders(headers, "POST", canonicalPath, idempotencyKey, correlationId))
                     .body(new SeatReleaseRequest(reason))
                     .retrieve()
                     .body(VOID_RESPONSE_TYPE);
@@ -199,6 +216,77 @@ public class SeatInventoryClient {
         } catch (RestClientException ex) {
             log.warn("Seat Inventory release response error for booking {}: {}", bookingId, ex.getMessage());
             throw new DownstreamServiceException("Seat Inventory release failed due to invalid response", ex);
+        }
+    }
+
+    /**
+     * Transitions an active Inventory reservation to CONFIRMED and marks seats BOOKED.
+     * Never treats payment success as seat confirmation unless Inventory performs the persistent transition.
+     */
+    public SeatReservationResponse confirmSeats(
+            UUID bookingId,
+            String transactionReference,
+            String idempotencyKey,
+            String correlationId
+    ) {
+        if (bookingId == null) {
+            throw new BadRequestException("INVALID_BOOKING_ID", "Booking ID is required for seat confirmation");
+        }
+        String canonicalPath = "/api/inventory/reservations/" + bookingId + "/confirm";
+        try {
+            ApiResponse<SeatReservationResponse> response = inventoryRestClient.post()
+                    .uri("/api/inventory/reservations/{bookingId}/confirm", bookingId)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .headers(headers -> applyHeaders(headers, "POST", canonicalPath, idempotencyKey, correlationId))
+                    .body(new SeatConfirmRequest(transactionReference))
+                    .retrieve()
+                    .body(RESERVATION_RESPONSE_TYPE);
+
+            if (response == null || !response.success() || response.data() == null) {
+                throw new DownstreamServiceException("Seat Inventory returned an empty confirmation response");
+            }
+            SeatReservationResponse data = response.data();
+            if (data.bookingId() != null && !bookingId.equals(data.bookingId())) {
+                throw new DownstreamServiceException("Seat Inventory returned mismatched bookingId during confirm");
+            }
+            InventoryReservationStatus parsed;
+            try {
+                parsed = InventoryReservationStatus.fromRemoteStatus(data.status());
+            } catch (IllegalArgumentException ex) {
+                throw new DownstreamServiceException("Seat Inventory returned invalid status during confirm", ex);
+            }
+            if (parsed != InventoryReservationStatus.CONFIRMED) {
+                throw new DownstreamServiceException("Seat Inventory returned unexpected confirm status: " + parsed);
+            }
+            return data;
+        } catch (HttpClientErrorException ex) {
+            if (ex.getStatusCode() == HttpStatus.CONFLICT) {
+                String remoteCode = extractRemoteErrorCode(ex);
+                String message = switch (remoteCode) {
+                    case "RESERVATION_EXPIRED" -> "Seat reservation has expired before confirmation";
+                    case "RESERVATION_RELEASED" -> "Seat reservation was already released before confirmation";
+                    case "RESERVATION_STATE_CONFLICT" -> "Seat reservation state conflicted with confirmation";
+                    default -> "Seat reservation expired or was already released before confirmation";
+                };
+                throw new ConflictException(remoteCode != null ? remoteCode : "RESERVATION_NOT_ACTIVE", message);
+            }
+            if (ex.getStatusCode() == HttpStatus.NOT_FOUND) {
+                throw new ResourceNotFoundException("Seat reservation not found for booking: " + bookingId);
+            }
+            if (ex.getStatusCode() == HttpStatus.BAD_REQUEST) {
+                throw new BadRequestException("INVALID_SEAT_CONFIRM_REQUEST", "Invalid seat confirmation request");
+            }
+            log.warn("Seat Inventory returned client error {} during confirm for booking {}",
+                    ex.getStatusCode(), bookingId);
+            throw new DownstreamServiceException("Seat Inventory rejected seat confirmation", ex);
+        } catch (HttpServerErrorException ex) {
+            log.error("Seat Inventory server error {} during confirm for booking {}", ex.getStatusCode(), bookingId);
+            throw new DownstreamServiceException("Seat Inventory server error during seat confirmation", ex);
+        } catch (ResourceAccessException ex) {
+            throw mapResourceAccessException("confirm", bookingId, ex);
+        } catch (RestClientException ex) {
+            log.error("Seat Inventory confirm response error for booking {}: {}", bookingId, ex.getMessage());
+            throw new DownstreamServiceException("Seat Inventory confirmation failed due to malformed response", ex);
         }
     }
 
@@ -268,7 +356,42 @@ public class SeatInventoryClient {
         return msg != null && msg.toLowerCase().contains("timed out");
     }
 
-    private void applyHeaders(HttpHeaders headers, String idempotencyKey, String correlationId) {
+    private String extractRemoteErrorCode(HttpClientErrorException ex) {
+        String body = ex.getResponseBodyAsString();
+        if (body == null || body.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode root = ERROR_BODY_MAPPER.readTree(body);
+            String code = root.path("errorCode").asText(null);
+            return (code != null && !code.isBlank()) ? code.trim() : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private void applyHeaders(
+            HttpHeaders headers,
+            String httpMethod,
+            String canonicalPath,
+            String idempotencyKey,
+            String correlationId
+    ) {
+        String signedServiceAssertion = serviceAssertionService.sign(serviceName, httpMethod, canonicalPath);
+        headers.set(SecurityHeaders.HEADER_INTERNAL_SERVICE_NAME, serviceName);
+        headers.set(SecurityHeaders.HEADER_INTERNAL_SERVICE_AUTH, signedServiceAssertion);
+
+        // Preserve optional audit user identity when invoked during an authenticated request; omitted in schedulers.
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication != null && authentication.isAuthenticated() && authentication.getName() != null) {
+            try {
+                UUID auditUserId = UUID.fromString(authentication.getName().trim());
+                headers.set(SecurityHeaders.HEADER_USER_ID, auditUserId.toString());
+            } catch (IllegalArgumentException ignored) {
+                // Non-UUID principal (e.g. anonymous or internal principal) is omitted from audit user header.
+            }
+        }
+
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
             headers.set(HEADER_IDEMPOTENCY_KEY, idempotencyKey);
         }

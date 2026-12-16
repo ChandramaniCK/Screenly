@@ -1,0 +1,89 @@
+package com.screenly.inventory.repository;
+
+import com.screenly.inventory.entity.OutboxEvent;
+import com.screenly.inventory.entity.OutboxStatus;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+public interface OutboxEventRepository extends JpaRepository<OutboxEvent, UUID> {
+
+    List<OutboxEvent> findByStatusOrderByCreatedAtAsc(OutboxStatus status, Pageable pageable);
+
+    Optional<OutboxEvent> findTopByAggregateTypeAndAggregateIdAndEventTypeOrderByCreatedAtDesc(
+            String aggregateType,
+            String aggregateId,
+            String eventType
+    );
+
+    @Query(value = """
+            SELECT * FROM outbox_events
+            WHERE status = 'PENDING'
+            ORDER BY created_at ASC
+            LIMIT :batchSize
+            FOR UPDATE SKIP LOCKED
+            """, nativeQuery = true)
+    List<OutboxEvent> claimPendingBatch(@Param("batchSize") int batchSize);
+
+    @Modifying
+    @Query("""
+            UPDATE OutboxEvent e
+            SET e.status = com.screenly.inventory.entity.OutboxStatus.FAILED,
+                e.lockedUntil = null,
+                e.retryCount = e.retryCount + 1,
+                e.lastError = 'Processing lease expired after max retries'
+            WHERE e.status = com.screenly.inventory.entity.OutboxStatus.PROCESSING
+              AND e.lockedUntil < :now
+              AND e.retryCount + 1 >= :maxRetries
+            """)
+    int failExpiredLeasesAtMaxRetries(@Param("now") Instant now, @Param("maxRetries") int maxRetries);
+
+    @Modifying
+    @Query("""
+            UPDATE OutboxEvent e
+            SET e.status = com.screenly.inventory.entity.OutboxStatus.PENDING,
+                e.lockedUntil = null,
+                e.retryCount = e.retryCount + 1,
+                e.lastError = 'Processing lease expired; requeued'
+            WHERE e.status = com.screenly.inventory.entity.OutboxStatus.PROCESSING
+              AND e.lockedUntil < :now
+              AND e.retryCount + 1 < :maxRetries
+            """)
+    int requeueExpiredLeases(@Param("now") Instant now, @Param("maxRetries") int maxRetries);
+
+    @Modifying
+    @Query("""
+            UPDATE OutboxEvent e
+            SET e.status = com.screenly.inventory.entity.OutboxStatus.PUBLISHED,
+                e.publishedAt = :publishedAt,
+                e.lockedUntil = null,
+                e.lastError = null
+            WHERE e.id = :id
+              AND e.status = com.screenly.inventory.entity.OutboxStatus.PROCESSING
+            """)
+    int markPublishedIfProcessing(@Param("id") UUID id, @Param("publishedAt") Instant publishedAt);
+
+    @Modifying
+    @Query("""
+            UPDATE OutboxEvent e
+            SET e.status = :nextStatus,
+                e.retryCount = :retryCount,
+                e.lockedUntil = null,
+                e.lastError = :lastError
+            WHERE e.id = :id
+              AND e.status = com.screenly.inventory.entity.OutboxStatus.PROCESSING
+            """)
+    int markAttemptFailedIfProcessing(
+            @Param("id") UUID id,
+            @Param("nextStatus") OutboxStatus nextStatus,
+            @Param("retryCount") int retryCount,
+            @Param("lastError") String lastError
+    );
+}
