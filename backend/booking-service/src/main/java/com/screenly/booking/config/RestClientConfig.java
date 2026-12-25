@@ -37,6 +37,19 @@ public class RestClientConfig {
                 .build();
     }
 
+    @Bean
+    public RestClient paymentRestClient(
+            RestClient.Builder builder,
+            @Value("${screenly.payment.base-url:http://localhost:8085}") String baseUrl,
+            @Value("${screenly.http.connect-timeout-ms:2000}") int connectTimeoutMs,
+            @Value("${screenly.http.read-timeout-ms:4000}") int readTimeoutMs
+    ) {
+        return builder.clone()
+                .baseUrl(baseUrl)
+                .requestFactory(requestFactory(connectTimeoutMs, readTimeoutMs))
+                .build();
+    }
+
     private SimpleClientHttpRequestFactory requestFactory(int connectTimeoutMs, int readTimeoutMs) {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(Duration.ofMillis(connectTimeoutMs));

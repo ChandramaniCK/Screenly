@@ -56,6 +56,15 @@ public class BookingRecoveryScheduler {
                 paymentConfirmationExecutor.executeClaimedReconciliation(task, task.bookingId().toString());
             }
         }
+
+        BookingTransactionService.RecoveryClaimBatch refundBatch =
+                transactionService.claimDuePaymentTasks(RecoveryTaskType.PAYMENT_REFUND, batchSize, leaseDurationMs);
+        if (refundBatch != null) {
+            logLeaseCounters(refundBatch, RecoveryTaskType.PAYMENT_REFUND);
+            for (BookingTransactionService.ClaimedRecoveryTask task : refundBatch.tasks()) {
+                paymentConfirmationExecutor.executeClaimedPaymentRefund(task, task.bookingId().toString());
+            }
+        }
     }
 
     private void logLeaseCounters(BookingTransactionService.RecoveryClaimBatch batch, RecoveryTaskType type) {

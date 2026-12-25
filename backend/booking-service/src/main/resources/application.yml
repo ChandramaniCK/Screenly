@@ -52,6 +52,8 @@ screenly:
   inventory:
     base-url: http://${INVENTORY_SERVICE_HOST:localhost}:${INVENTORY_SERVICE_PORT:8084}
     reservation-mode: ${INVENTORY_RESERVATION_MODE:SYNC_HTTP}
+  payment:
+    base-url: http://${PAYMENT_SERVICE_HOST:localhost}:${PAYMENT_SERVICE_PORT:8085}
   booking:
     reservation-ttl-seconds: 300
     max-active-per-user: ${SCREENLY_MAX_ACTIVE_BOOKINGS_PER_USER:3}

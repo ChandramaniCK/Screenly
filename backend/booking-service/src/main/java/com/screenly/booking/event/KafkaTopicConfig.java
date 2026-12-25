@@ -52,8 +52,18 @@ public class KafkaTopicConfig {
     }
 
     @Bean
+    public NewTopic paymentSuccessTopic() {
+        return TopicBuilder.name(KafkaTopics.PAYMENT_SUCCESS).partitions(3).replicas(1).build();
+    }
+
+    @Bean
     public NewTopic paymentSuccessDltTopic() {
         return TopicBuilder.name(KafkaTopics.PAYMENT_SUCCESS + KafkaTopics.DLT_SUFFIX).partitions(3).replicas(1).build();
+    }
+
+    @Bean
+    public NewTopic paymentFailedTopic() {
+        return TopicBuilder.name(KafkaTopics.PAYMENT_FAILED).partitions(3).replicas(1).build();
     }
 
     @Bean

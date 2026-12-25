@@ -80,6 +80,7 @@ public final class E2ETestEnvironment {
         this.kafka.start();
         this.redis.start();
 
+        preCreateInventoryTopics();
         createServiceDatabases();
         this.inventoryDouble = new ControlledInventoryTestDouble();
 
@@ -352,6 +353,19 @@ public final class E2ETestEnvironment {
 
     private UUID extractDataId(String json) throws Exception {
         return UUID.fromString(objectMapper.readTree(json).path("data").path("id").asText());
+    }
+
+    private void preCreateInventoryTopics() {
+        try (org.apache.kafka.clients.admin.AdminClient admin = org.apache.kafka.clients.admin.AdminClient.create(
+                Map.of(org.apache.kafka.clients.admin.AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers()))) {
+            admin.createTopics(List.of(
+                    new org.apache.kafka.clients.admin.NewTopic(com.screenly.common.event.KafkaTopics.SEATS_RESERVED, 3, (short) 1),
+                    new org.apache.kafka.clients.admin.NewTopic(com.screenly.common.event.KafkaTopics.SEATS_RESERVATION_FAILED, 3, (short) 1),
+                    new org.apache.kafka.clients.admin.NewTopic(com.screenly.common.event.KafkaTopics.SEATS_EXPIRED, 3, (short) 1)
+            )).all().get(30, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception ex) {
+            throw new IllegalStateException("Failed pre-creating E2E inventory Kafka topics", ex);
+        }
     }
 
     private void createServiceDatabases() {

@@ -21,6 +21,12 @@ public interface BookingRecoveryTaskRepository extends JpaRepository<BookingReco
 
     List<BookingRecoveryTask> findByStatusOrderByNextAttemptAtAsc(RecoveryTaskStatus status, Pageable pageable);
 
+    List<BookingRecoveryTask> findByTaskTypeAndStatusOrderByNextAttemptAtAsc(
+            RecoveryTaskType taskType,
+            RecoveryTaskStatus status,
+            Pageable pageable
+    );
+
     Page<BookingRecoveryTask> findByStatusAndNextAttemptAtLessThanEqualOrderByNextAttemptAtAsc(
             RecoveryTaskStatus status,
             Instant cutoff,

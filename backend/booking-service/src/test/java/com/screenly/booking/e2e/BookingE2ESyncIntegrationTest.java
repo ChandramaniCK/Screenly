@@ -121,7 +121,7 @@ class BookingE2ESyncIntegrationTest {
     @BeforeAll
     void startGatewayAndAuthenticateAdmin() throws Exception {
         for (MessageListenerContainer container : kafkaListenerEndpointRegistry.getListenerContainers()) {
-            ContainerTestUtils.waitForAssignment(container, 1);
+            ContainerTestUtils.waitForAssignment(container, 3);
         }
         this.objectMapper = ENV.getObjectMapper();
         this.gateway = ENV.startGatewayForBookingPort(bookingPort);

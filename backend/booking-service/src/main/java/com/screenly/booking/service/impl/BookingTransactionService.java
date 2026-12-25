@@ -227,8 +227,17 @@ public class BookingTransactionService {
     public record PaymentReconcileOutcome(
             boolean splitBrainAnomaly,
             boolean releaseTriggered,
-            RecoveryTaskStatus taskStatus
+            RecoveryTaskStatus taskStatus,
+            boolean refundQueued,
+            boolean confirmHealed
     ) {
+        public PaymentReconcileOutcome(
+                boolean splitBrainAnomaly,
+                boolean releaseTriggered,
+                RecoveryTaskStatus taskStatus
+        ) {
+            this(splitBrainAnomaly, releaseTriggered, taskStatus, false, false);
+        }
     }
 
     public record RecoveryClaimBatch(
@@ -443,11 +452,14 @@ public class BookingTransactionService {
             return;
         }
 
+        boolean wasAwaitingPayment = booking.getStatus() == BookingStatus.AWAITING_PAYMENT;
         booking.setStatus(BookingStatus.FAILED);
         booking.setFailureReason(truncateReason(reason));
         Booking saved = bookingRepository.save(booking);
 
-        if (emitCancellationEvent) {
+        // Once AWAITING_PAYMENT was reached, BookingCreatedEvent may already be visible to Payment Service,
+        // so always emit BookingCancelledEvent and schedule SEAT_RELEASE.
+        if (emitCancellationEvent || wasAwaitingPayment) {
             enqueueCancellationEvent(saved, reason, correlationId);
             enqueueOrReopenSeatRelease(saved.getId(), reason, currentMillis());
         }
@@ -599,15 +611,36 @@ public class BookingTransactionService {
 
     @Transactional
     public RecoveryClaimBatch claimDuePaymentTasks(RecoveryTaskType taskType, int batchSize, long leaseDurationMs) {
-        if (taskType != RecoveryTaskType.PAYMENT_CONFIRM && taskType != RecoveryTaskType.PAYMENT_RECONCILE) {
+        if (taskType != RecoveryTaskType.PAYMENT_CONFIRM
+                && taskType != RecoveryTaskType.PAYMENT_RECONCILE
+                && taskType != RecoveryTaskType.PAYMENT_REFUND) {
             throw new IllegalArgumentException("Unsupported payment recovery task type: " + taskType);
         }
         return claimDueRecoveryTasksByType(taskType, batchSize, leaseDurationMs);
     }
 
+    @Transactional
+    public Optional<ClaimedRecoveryTask> claimSinglePaymentRefundTask(UUID bookingId, long leaseDurationMs) {
+        BookingRecoveryTask task = recoveryTaskRepository
+                .findByBookingIdAndTaskType(bookingId, RecoveryTaskType.PAYMENT_REFUND)
+                .orElse(null);
+        if (task == null || task.getStatus() != RecoveryTaskStatus.PENDING) {
+            return Optional.empty();
+        }
+        Instant now = currentMillis();
+        Instant leaseUntil = now.plusMillis(leaseDurationMs);
+        task.setStatus(RecoveryTaskStatus.PROCESSING);
+        task.setLockedUntil(leaseUntil);
+        BookingRecoveryTask saved = recoveryTaskRepository.saveAndFlush(task);
+        return Optional.of(toClaimedTask(saved, leaseUntil));
+    }
+
     private RecoveryClaimBatch claimDueRecoveryTasksByType(RecoveryTaskType taskType, int batchSize, long leaseDurationMs) {
         Instant now = currentMillis();
         int expiredFailed = recoveryTaskRepository.failExpiredLeasesAtMaxRetries(taskType, now);
+        if (taskType == RecoveryTaskType.PAYMENT_CONFIRM && expiredFailed > 0) {
+            enqueueReconcileForExhaustedConfirmTasks(now);
+        }
         int requeued = recoveryTaskRepository.requeueExpiredLeases(taskType, now);
 
         List<BookingRecoveryTask> due = recoveryTaskRepository.claimDuePendingBatch(
@@ -646,6 +679,15 @@ public class BookingTransactionService {
                 task.setLockedUntil(null);
                 task.setLastAttemptAt(now);
                 task.setLastError(null);
+                recoveryTaskRepository.saveAndFlush(task);
+                continue;
+            }
+            if (taskType == RecoveryTaskType.PAYMENT_REFUND
+                    && (booking == null || booking.getStatus() == BookingStatus.CONFIRMED)) {
+                task.setStatus(RecoveryTaskStatus.SUCCEEDED);
+                task.setLockedUntil(null);
+                task.setLastAttemptAt(now);
+                task.setLastError("Skipped refund: booking is " + (booking != null ? booking.getStatus() : "MISSING"));
                 recoveryTaskRepository.saveAndFlush(task);
                 continue;
             }
@@ -1538,21 +1580,76 @@ public class BookingTransactionService {
             enqueueCancellationEvent(saved, reason, correlationId);
         }
 
-        // Track durable refund-reconciliation evidence so paid transactions rejected by Inventory are never silent.
+        // Track durable refund-reconciliation evidence AND enqueue a durable PAYMENT_REFUND recovery task
+        // so paid transactions rejected by Inventory converge automatically even if Kafka is delayed.
         String txRef = task.transactionReference() != null ? task.transactionReference() : booking.getTransactionReference();
+        String refundReason = "Refund required: payment " + txRef + " failed Inventory confirm (" + errorCode + ")";
         recordTerminalPaymentRefundAudit(
                 booking.getId(),
                 task.sourceEventId(),
                 task.sourceEventType(),
                 txRef,
-                "Refund reconciliation required: payment " + txRef + " failed Inventory confirm (" + errorCode + ")",
-                RecoveryTaskStatus.FAILED,
+                refundReason,
+                RecoveryTaskStatus.SUCCEEDED,
+                now
+        );
+        enqueueOrReopenPaymentRefund(
+                booking.getId(),
+                refundReason,
+                task.sourceEventId(),
+                task.sourceEventType(),
+                txRef,
                 now
         );
     }
 
+    @Transactional
+    public void schedulePaymentReconcileAfterConfirmExhausted(ClaimedRecoveryTask confirmTask, String reason) {
+        if (confirmTask == null || confirmTask.bookingId() == null) {
+            return;
+        }
+        Booking booking = bookingRepository.findForUpdateById(confirmTask.bookingId()).orElse(null);
+        if (booking == null || booking.getStatus() != BookingStatus.CONFIRMING_PAYMENT) {
+            return;
+        }
+        Instant now = currentMillis();
+        String effectiveReason = truncateReason(
+                "PAYMENT_CONFIRM exhausted retries; reconciling Inventory: "
+                        + (reason != null && !reason.isBlank() ? reason : "downstream unavailable")
+        );
+        BookingRecoveryTask reconcileTask = recoveryTaskRepository
+                .findByBookingIdAndTaskType(booking.getId(), RecoveryTaskType.PAYMENT_RECONCILE)
+                .orElseGet(() -> BookingRecoveryTask.builder()
+                        .bookingId(booking.getId())
+                        .taskType(RecoveryTaskType.PAYMENT_RECONCILE)
+                        .idempotencyKey("pay-reconcile-" + booking.getId())
+                        .maxRetries(Math.max(defaultRecoveryMaxRetries, 6))
+                        .build());
+        if (reconcileTask.getStatus() == RecoveryTaskStatus.PENDING
+                || reconcileTask.getStatus() == RecoveryTaskStatus.PROCESSING) {
+            return;
+        }
+        reconcileTask.setReason(effectiveReason);
+        reconcileTask.setStatus(RecoveryTaskStatus.PENDING);
+        reconcileTask.setRetryCount(0);
+        reconcileTask.setNextAttemptAt(now);
+        reconcileTask.setLockedUntil(null);
+        reconcileTask.setLastError(truncateError(effectiveReason));
+        if (confirmTask.sourceEventId() != null) {
+            reconcileTask.setSourceEventId(confirmTask.sourceEventId());
+        }
+        if (confirmTask.sourceEventType() != null) {
+            reconcileTask.setSourceEventType(confirmTask.sourceEventType());
+        }
+        if (confirmTask.transactionReference() != null) {
+            reconcileTask.setTransactionReference(confirmTask.transactionReference());
+        }
+        recoveryTaskRepository.saveAndFlush(reconcileTask);
+    }
+
     /**
-     * TX2 for durable PAYMENT_RECONCILE tasks when a paid event collided with a terminal unconfirmed booking.
+     * TX2 for durable PAYMENT_RECONCILE tasks handling both terminal-booking mismatches and
+     * CONFIRMING_PAYMENT bookings whose PAYMENT_CONFIRM task exhausted retries.
      */
     @Transactional
     public PaymentReconcileOutcome applyPaymentReconcileOutcome(
@@ -1563,6 +1660,11 @@ public class BookingTransactionService {
         Instant now = currentMillis();
         InventoryReservationStatus remoteStatus = lookup.status();
         Booking booking = bookingRepository.findForUpdateById(task.bookingId()).orElse(null);
+
+        // Self-healing path for bookings stuck in CONFIRMING_PAYMENT after PAYMENT_CONFIRM exhaustion.
+        if (booking != null && booking.getStatus() == BookingStatus.CONFIRMING_PAYMENT) {
+            return reconcileConfirmingPaymentBooking(task, booking, remoteStatus, correlationId, now);
+        }
 
         if (remoteStatus == InventoryReservationStatus.CONFIRMED) {
             String msg = "SPLIT_BRAIN: Inventory is CONFIRMED while booking " + task.bookingId()
@@ -1580,18 +1682,30 @@ public class BookingTransactionService {
             if (updated == 0) {
                 throw new LeaseLostException("Lost lease ownership on PAYMENT_RECONCILE task " + task.id());
             }
-            return new PaymentReconcileOutcome(true, false, RecoveryTaskStatus.FAILED);
+            return new PaymentReconcileOutcome(true, false, RecoveryTaskStatus.FAILED, false, false);
         }
 
+        String refundReason = "Refund required after payment mismatch reconciliation (booking="
+                + (booking != null ? booking.getStatus() : "MISSING")
+                + ", inventory=" + remoteStatus + ")";
+
         if (remoteStatus == InventoryReservationStatus.RESERVED) {
-            if (booking != null && booking.getStatus() != BookingStatus.CONFIRMED && booking.getStatus() != BookingStatus.CONFIRMING_PAYMENT) {
+            if (booking != null && booking.getStatus() != BookingStatus.CONFIRMED) {
                 enqueueOrReopenSeatRelease(
                         booking.getId(),
                         "Releasing active Inventory hold found during payment mismatch reconciliation",
                         now
                 );
+                enqueueOrReopenPaymentRefund(
+                        booking.getId(),
+                        refundReason,
+                        task.sourceEventId(),
+                        task.sourceEventType(),
+                        task.transactionReference(),
+                        now
+                );
             }
-            String msg = "Inventory was still RESERVED; SEAT_RELEASE triggered, refund required for payment "
+            String msg = "Inventory was still RESERVED; SEAT_RELEASE and PAYMENT_REFUND queued for payment "
                     + task.transactionReference();
             int updated = recoveryTaskRepository.markReconcileCompletedIfProcessingOwned(
                     task.id(),
@@ -1602,10 +1716,22 @@ public class BookingTransactionService {
             if (updated == 0) {
                 throw new LeaseLostException("Lost lease ownership on PAYMENT_RECONCILE task " + task.id());
             }
-            return new PaymentReconcileOutcome(false, true, RecoveryTaskStatus.SUCCEEDED);
+            return new PaymentReconcileOutcome(false, true, RecoveryTaskStatus.SUCCEEDED, booking != null && booking.getStatus() != BookingStatus.CONFIRMED, false);
         }
 
-        String msg = "Verified Inventory status " + remoteStatus + "; refund reconciliation required for payment "
+        boolean queuedRefund = false;
+        if (booking != null && booking.getStatus() != BookingStatus.CONFIRMED) {
+            enqueueOrReopenPaymentRefund(
+                    booking.getId(),
+                    refundReason,
+                    task.sourceEventId(),
+                    task.sourceEventType(),
+                    task.transactionReference(),
+                    now
+            );
+            queuedRefund = true;
+        }
+        String msg = "Verified Inventory status " + remoteStatus + "; durable PAYMENT_REFUND queued for payment "
                 + task.transactionReference();
         int updated = recoveryTaskRepository.markReconcileCompletedIfProcessingOwned(
                 task.id(),
@@ -1616,7 +1742,225 @@ public class BookingTransactionService {
         if (updated == 0) {
             throw new LeaseLostException("Lost lease ownership on PAYMENT_RECONCILE task " + task.id());
         }
-        return new PaymentReconcileOutcome(false, false, RecoveryTaskStatus.SUCCEEDED);
+        return new PaymentReconcileOutcome(false, false, RecoveryTaskStatus.SUCCEEDED, queuedRefund, false);
+    }
+
+    private PaymentReconcileOutcome reconcileConfirmingPaymentBooking(
+            ClaimedRecoveryTask task,
+            Booking booking,
+            InventoryReservationStatus remoteStatus,
+            String correlationId,
+            Instant now
+    ) {
+        if (remoteStatus == InventoryReservationStatus.CONFIRMED) {
+            int updated = recoveryTaskRepository.markReconcileCompletedIfProcessingOwned(
+                    task.id(),
+                    task.lockedUntil(),
+                    now,
+                    "Self-healed CONFIRMING_PAYMENT -> CONFIRMED after verifying Inventory is CONFIRMED"
+            );
+            if (updated == 0) {
+                throw new LeaseLostException("Lost lease ownership on PAYMENT_RECONCILE task " + task.id());
+            }
+            if (task.sourceEventId() != null) {
+                processedEventRepository.insertIfAbsent(
+                        task.sourceEventId(),
+                        task.sourceEventType() != null ? task.sourceEventType() : "PaymentSuccessEvent",
+                        booking.getId(),
+                        now
+                );
+            }
+            String txRef = normalizeTxRef(task.transactionReference());
+            if (txRef != null) {
+                booking.setTransactionReference(txRef);
+            }
+            booking.setStatus(BookingStatus.CONFIRMED);
+            booking.setConfirmedAt(now);
+            Booking saved = bookingRepository.saveAndFlush(booking);
+            List<String> seatNumbers = saved.getSeats().stream().map(BookingSeat::getSeatNumber).toList();
+            outboxWriter.enqueue(
+                    "Booking",
+                    saved.getId().toString(),
+                    "BookingConfirmedEvent",
+                    KafkaTopics.BOOKING_CONFIRMED,
+                    correlationId,
+                    new BookingConfirmedEvent(
+                            saved.getId(),
+                            saved.getBookingReference(),
+                            saved.getUserId(),
+                            saved.getUserEmail(),
+                            saved.getShowId(),
+                            seatNumbers,
+                            saved.getTotalAmount(),
+                            saved.getCurrency(),
+                            saved.getTransactionReference(),
+                            now
+                    )
+            );
+            return new PaymentReconcileOutcome(false, false, RecoveryTaskStatus.SUCCEEDED, false, true);
+        }
+
+        if (remoteStatus == InventoryReservationStatus.RESERVED) {
+            // Re-open PAYMENT_CONFIRM so BookingRecoveryScheduler retries Inventory confirm safely.
+            int updated = recoveryTaskRepository.markReconcileCompletedIfProcessingOwned(
+                    task.id(),
+                    task.lockedUntil(),
+                    now,
+                    "Inventory is still RESERVED; reopened PAYMENT_CONFIRM retry"
+            );
+            if (updated == 0) {
+                throw new LeaseLostException("Lost lease ownership on PAYMENT_RECONCILE task " + task.id());
+            }
+            reopenPaymentConfirmTask(booking.getId(), task, now);
+            return new PaymentReconcileOutcome(false, false, RecoveryTaskStatus.SUCCEEDED, false, false);
+        }
+
+        // RELEASED / EXPIRED / NOT_FOUND -> finalize booking failure/expiry and durably queue refund.
+        int updated = recoveryTaskRepository.markReconcileCompletedIfProcessingOwned(
+                task.id(),
+                task.lockedUntil(),
+                now,
+                "Resolved CONFIRMING_PAYMENT against Inventory status " + remoteStatus + "; durable PAYMENT_REFUND queued"
+        );
+        if (updated == 0) {
+            throw new LeaseLostException("Lost lease ownership on PAYMENT_RECONCILE task " + task.id());
+        }
+        String reason = "Seat reservation unavailable during payment confirmation reconciliation (" + remoteStatus + ")";
+        if (remoteStatus == InventoryReservationStatus.EXPIRED) {
+            booking.setStatus(BookingStatus.EXPIRED);
+            booking.setExpiredAt(now);
+            booking.setFailureReason(truncateReason(reason));
+            Booking saved = bookingRepository.saveAndFlush(booking);
+            outboxWriter.enqueue(
+                    "Booking",
+                    saved.getId().toString(),
+                    "BookingExpiredEvent",
+                    KafkaTopics.BOOKING_EXPIRED,
+                    correlationId,
+                    new BookingExpiredEvent(
+                            saved.getId(),
+                            saved.getBookingReference(),
+                            saved.getUserId(),
+                            saved.getUserEmail(),
+                            saved.getShowId(),
+                            now
+                    )
+            );
+        } else {
+            booking.setStatus(BookingStatus.FAILED);
+            booking.setFailureReason(truncateReason(reason));
+            Booking saved = bookingRepository.saveAndFlush(booking);
+            enqueueCancellationEvent(saved, reason, correlationId);
+        }
+        String txRef = task.transactionReference() != null ? task.transactionReference() : booking.getTransactionReference();
+        enqueueOrReopenPaymentRefund(
+                booking.getId(),
+                "Refund required: booking failed confirmation reconciliation (" + remoteStatus + ")",
+                task.sourceEventId(),
+                task.sourceEventType(),
+                txRef,
+                now
+        );
+        return new PaymentReconcileOutcome(false, false, RecoveryTaskStatus.SUCCEEDED, true, false);
+    }
+
+    private void enqueueReconcileForExhaustedConfirmTasks(Instant now) {
+        List<BookingRecoveryTask> failedConfirms = recoveryTaskRepository.findByTaskTypeAndStatusOrderByNextAttemptAtAsc(
+                RecoveryTaskType.PAYMENT_CONFIRM,
+                RecoveryTaskStatus.FAILED,
+                org.springframework.data.domain.PageRequest.of(0, 50)
+        );
+        for (BookingRecoveryTask failed : failedConfirms) {
+            Booking booking = bookingRepository.findById(failed.getBookingId()).orElse(null);
+            if (booking == null || booking.getStatus() != BookingStatus.CONFIRMING_PAYMENT) {
+                continue;
+            }
+            if (recoveryTaskRepository.findByBookingIdAndTaskType(booking.getId(), RecoveryTaskType.PAYMENT_RECONCILE).isPresent()) {
+                continue;
+            }
+            recoveryTaskRepository.saveAndFlush(BookingRecoveryTask.builder()
+                    .bookingId(booking.getId())
+                    .taskType(RecoveryTaskType.PAYMENT_RECONCILE)
+                    .idempotencyKey("pay-reconcile-" + booking.getId())
+                    .reason("PAYMENT_CONFIRM lease expired at max retries; reconciling Inventory")
+                    .status(RecoveryTaskStatus.PENDING)
+                    .retryCount(0)
+                    .maxRetries(Math.max(defaultRecoveryMaxRetries, 6))
+                    .nextAttemptAt(now)
+                    .sourceEventId(failed.getSourceEventId())
+                    .sourceEventType(failed.getSourceEventType())
+                    .transactionReference(failed.getTransactionReference())
+                    .build());
+        }
+    }
+
+    private void reopenPaymentConfirmTask(UUID bookingId, ClaimedRecoveryTask reconcileTask, Instant now) {
+        BookingRecoveryTask confirmTask = recoveryTaskRepository
+                .findByBookingIdAndTaskType(bookingId, RecoveryTaskType.PAYMENT_CONFIRM)
+                .orElseGet(() -> BookingRecoveryTask.builder()
+                        .bookingId(bookingId)
+                        .taskType(RecoveryTaskType.PAYMENT_CONFIRM)
+                        .idempotencyKey("pay-confirm-" + bookingId)
+                        .maxRetries(Math.max(defaultRecoveryMaxRetries, 6))
+                        .build());
+        confirmTask.setStatus(RecoveryTaskStatus.PENDING);
+        confirmTask.setRetryCount(0);
+        confirmTask.setNextAttemptAt(now);
+        confirmTask.setLockedUntil(null);
+        confirmTask.setReason("Reopened after verifying Inventory is still RESERVED");
+        confirmTask.setLastError(null);
+        if (reconcileTask.sourceEventId() != null) {
+            confirmTask.setSourceEventId(reconcileTask.sourceEventId());
+        }
+        if (reconcileTask.sourceEventType() != null) {
+            confirmTask.setSourceEventType(reconcileTask.sourceEventType());
+        }
+        if (reconcileTask.transactionReference() != null) {
+            confirmTask.setTransactionReference(reconcileTask.transactionReference());
+        }
+        recoveryTaskRepository.saveAndFlush(confirmTask);
+    }
+
+    private void enqueueOrReopenPaymentRefund(
+            UUID bookingId,
+            String reason,
+            UUID sourceEventId,
+            String sourceEventType,
+            String txRef,
+            Instant now
+    ) {
+        String normalizedReason = truncateReason(reason != null && !reason.isBlank() ? reason : "Payment refund required");
+        Optional<BookingRecoveryTask> existingOpt =
+                recoveryTaskRepository.findByBookingIdAndTaskType(bookingId, RecoveryTaskType.PAYMENT_REFUND);
+        if (existingOpt.isEmpty()) {
+            recoveryTaskRepository.saveAndFlush(BookingRecoveryTask.builder()
+                    .bookingId(bookingId)
+                    .taskType(RecoveryTaskType.PAYMENT_REFUND)
+                    .idempotencyKey("pay-refund-" + bookingId)
+                    .reason(normalizedReason)
+                    .status(RecoveryTaskStatus.PENDING)
+                    .retryCount(0)
+                    .maxRetries(Math.max(defaultRecoveryMaxRetries, 6))
+                    .nextAttemptAt(now)
+                    .sourceEventId(sourceEventId)
+                    .sourceEventType(sourceEventType)
+                    .transactionReference(txRef)
+                    .build());
+            return;
+        }
+        BookingRecoveryTask existing = existingOpt.get();
+        if (existing.getStatus() == RecoveryTaskStatus.SUCCEEDED
+                || existing.getStatus() == RecoveryTaskStatus.PROCESSING
+                || existing.getStatus() == RecoveryTaskStatus.PENDING) {
+            return;
+        }
+        existing.setStatus(RecoveryTaskStatus.PENDING);
+        existing.setReason(normalizedReason);
+        existing.setRetryCount(0);
+        existing.setNextAttemptAt(now);
+        existing.setLockedUntil(null);
+        existing.setLastError(null);
+        recoveryTaskRepository.saveAndFlush(existing);
     }
 
     @Transactional

@@ -104,6 +104,15 @@ public class JwtAuthenticationFilter implements GlobalFilter, Ordered {
             );
         }
 
+        if (isBlockedInternalPaymentEndpoint(classifiedPath, method)) {
+            return writeError(
+                    exchange,
+                    HttpStatus.FORBIDDEN,
+                    "FORBIDDEN",
+                    "External access to internal payment endpoints is forbidden"
+            );
+        }
+
         if (isPublicEndpoint(classifiedPath, method)) {
             return chain.filter(exchange.mutate().request(cleanBuilder.build()).build());
         }
@@ -254,6 +263,17 @@ public class JwtAuthenticationFilter implements GlobalFilter, Ordered {
             return !(HttpMethod.GET.equals(method) && lower.startsWith("/api/inventory/shows/"));
         }
         return false;
+    }
+
+    private boolean isBlockedInternalPaymentEndpoint(String path, HttpMethod method) {
+        if (HttpMethod.OPTIONS.equals(method)) {
+            return false;
+        }
+        String lower = path.toLowerCase(Locale.ROOT);
+        return lower.equals("/api/payments/internal")
+                || lower.startsWith("/api/payments/internal/")
+                || lower.equals("/api/payments/callbacks")
+                || lower.startsWith("/api/payments/callbacks/");
     }
 
     private boolean isPublicEndpoint(String path, HttpMethod method) {

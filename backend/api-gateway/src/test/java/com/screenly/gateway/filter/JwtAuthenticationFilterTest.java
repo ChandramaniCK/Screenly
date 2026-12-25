@@ -398,6 +398,64 @@ class JwtAuthenticationFilterTest {
     }
 
     @Test
+    void internalPaymentAndCallbackEndpointsShouldBeBlockedExternallyEvenForAdminAndEncodedPaths() {
+        String adminToken = createToken(UUID.randomUUID().toString(), "admin@screenly.dev", "ADMIN");
+        List<String> blockedPaths = List.of(
+                "/api/payments/internal",
+                "/api/payments/internal/bookings/" + UUID.randomUUID(),
+                "/api/payments/internal/bookings/" + UUID.randomUUID() + "/refund",
+                "/api/payments/callbacks/provider",
+                "/api/PAYMENTS/INTERNAL/bookings/" + UUID.randomUUID()
+        );
+        for (String path : blockedPaths) {
+            MockServerWebExchange exchange = MockServerWebExchange.from(
+                    MockServerHttpRequest.post(path)
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                            .build()
+            );
+            AtomicBoolean forwarded = new AtomicBoolean(false);
+            jwtFilter.filter(exchange, ex -> {
+                forwarded.set(true);
+                return Mono.empty();
+            }).block();
+            assertThat(forwarded.get()).isFalse();
+            assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        }
+
+        for (String encodedBypass : List.of(
+                "/api/payments/%69nternal/bookings/" + UUID.randomUUID(),
+                "/api/payments/show/../internal/bookings/" + UUID.randomUUID(),
+                "/api/payments/%63allbacks/provider"
+        )) {
+            ServerWebExchange exchange = mockExchangeWithRawPath(encodedBypass);
+            org.springframework.http.server.RequestPath reqPath =
+                    org.springframework.http.server.RequestPath.parse(encodedBypass, "");
+            when(exchange.getRequest().getMethod()).thenReturn(HttpMethod.POST);
+            when(exchange.getRequest().getPath()).thenReturn(reqPath);
+            AtomicBoolean forwarded = new AtomicBoolean(false);
+            jwtFilter.filter(exchange, ex -> {
+                forwarded.set(true);
+                return Mono.empty();
+            }).block();
+            assertThat(forwarded.get()).isFalse();
+            assertThat(exchange.getResponse().getStatusCode()).isIn(HttpStatus.BAD_REQUEST, HttpStatus.FORBIDDEN);
+        }
+
+        // Standard authenticated payment routes remain forwarded
+        MockServerWebExchange allowed = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/payments")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                        .build()
+        );
+        AtomicBoolean forwarded = new AtomicBoolean(false);
+        jwtFilter.filter(allowed, ex -> {
+            forwarded.set(true);
+            return Mono.empty();
+        }).block();
+        assertThat(forwarded.get()).isTrue();
+    }
+
+    @Test
     void correlationIdFilterShouldGenerateHeaderWhenMissingOversizedOrContainsCrlf() {
         for (String badId : List.of("", "a".repeat(129), "corr\r\nInjected: bad", "bad space!")) {
             MockServerWebExchange exchange = MockServerWebExchange.from(

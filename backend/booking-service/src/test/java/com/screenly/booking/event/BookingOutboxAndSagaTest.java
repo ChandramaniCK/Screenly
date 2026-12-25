@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.screenly.booking.client.InventoryReservationStatus;
+import com.screenly.booking.client.PaymentClient;
 import com.screenly.booking.client.SeatInventoryClient;
 import com.screenly.booking.client.SeatReleaseOutcome;
 import com.screenly.booking.client.SeatReservationLookupResult;
@@ -80,6 +81,9 @@ class BookingOutboxAndSagaTest {
     private BookingTransactionService transactionService;
     @Mock
     private SeatInventoryClient seatInventoryClient;
+
+    @Mock
+    private PaymentClient paymentClient;
     @Mock
     private TransactionTemplate transactionTemplate;
 
@@ -112,7 +116,7 @@ class BookingOutboxAndSagaTest {
 
         seatReleaseExecutor = new SeatReleaseExecutor(transactionService, seatInventoryClient, registryProvider);
         paymentConfirmationExecutor = new PaymentConfirmationExecutor(
-                transactionService, seatInventoryClient, seatReleaseExecutor, registryProvider
+                transactionService, seatInventoryClient, seatReleaseExecutor, paymentClient, registryProvider
         );
         sagaConsumer = new BookingSagaConsumer(
                 objectMapper,
@@ -360,5 +364,29 @@ class BookingOutboxAndSagaTest {
         paymentConfirmationExecutor.executeClaimedReconciliation(reconcileTask, reconcileBookingId.toString());
         assertThat(meterRegistry.find("screenly.booking.payment.split_brain").tag("reason", "inventory_confirmed_terminal_booking").counter().count())
                 .isEqualTo(1.0);
+
+        // Exhausting PAYMENT_CONFIRM schedules durable PAYMENT_RECONCILE
+        when(transactionService.markRecoveryRetryOrExhausted(eq(confirmTask), eq(5000L), eq(120000L), anyString()))
+                .thenReturn(new BookingTransactionService.RecoveryAttemptOutcome(true, RecoveryTaskStatus.FAILED, 6, Instant.now()));
+        paymentConfirmationExecutor.executeClaimedConfirmation(confirmTask, confirmBookingId.toString(), false);
+        verify(transactionService).schedulePaymentReconcileAfterConfirmExhausted(eq(confirmTask), anyString());
+
+        // PAYMENT_REFUND executor marks task SUCCEEDED when payment-service queues refund, and FAILED on REFUND_FAILED
+        UUID refundBookingId = UUID.randomUUID();
+        BookingTransactionService.ClaimedRecoveryTask refundTask = new BookingTransactionService.ClaimedRecoveryTask(
+                UUID.randomUUID(), refundBookingId, RecoveryTaskType.PAYMENT_REFUND, "pay-refund-" + refundBookingId,
+                "Refund mismatch", 0, 6, lease, eventId, "PaymentSuccessEvent", "TXN-REF-1"
+        );
+        when(paymentClient.triggerRefund(refundBookingId, "Refund mismatch", refundBookingId.toString()))
+                .thenReturn(new PaymentClient.RefundTriggerResult(
+                        PaymentClient.RefundTriggerOutcome.QUEUED_OR_IN_PROGRESS, "PENDING", null));
+        paymentConfirmationExecutor.executeClaimedPaymentRefund(refundTask, refundBookingId.toString());
+        verify(transactionService).markRecoverySucceeded(refundTask.id(), lease);
+
+        when(paymentClient.triggerRefund(refundBookingId, "Refund mismatch", refundBookingId.toString()))
+                .thenReturn(new PaymentClient.RefundTriggerResult(
+                        PaymentClient.RefundTriggerOutcome.FAILED_REQUIRES_MANUAL_RETRY, "FAILED", "Bank rejected"));
+        paymentConfirmationExecutor.executeClaimedPaymentRefund(refundTask, refundBookingId.toString());
+        verify(transactionService).markRecoveryPermanentFailure(refundTask.id(), lease, 0, "Bank rejected");
     }
 }

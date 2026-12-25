@@ -2,6 +2,7 @@ package com.screenly.booking;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.screenly.booking.client.CatalogClient;
+import com.screenly.booking.client.PaymentClient;
 import com.screenly.booking.client.CatalogSeatTemplateDto;
 import com.screenly.booking.client.CatalogShowDto;
 import com.screenly.booking.client.InventoryReservationStatus;
@@ -160,6 +161,9 @@ class BookingPostgresKafkaIntegrationTest {
     @MockitoBean
     private SeatInventoryClient seatInventoryClient;
 
+    @MockitoBean
+    private PaymentClient paymentClient;
+
     @Autowired
     private BookingServiceImpl bookingService;
 
@@ -226,6 +230,10 @@ class BookingPostgresKafkaIntegrationTest {
     @BeforeEach
     void resetModeAndDatabase() {
         ReflectionTestUtils.setField(bookingService, "reservationMode", "SYNC_HTTP");
+        org.mockito.Mockito.reset(paymentClient);
+        when(paymentClient.triggerRefund(any(), any(), any()))
+                .thenReturn(new PaymentClient.RefundTriggerResult(
+                        PaymentClient.RefundTriggerOutcome.QUEUED_OR_IN_PROGRESS, "PENDING", null));
         transactionTemplate.executeWithoutResult(status -> {
             recoveryTaskRepository.deleteAllInBatch();
             outboxEventRepository.deleteAllInBatch();
@@ -1826,6 +1834,224 @@ class BookingPostgresKafkaIntegrationTest {
 
         assertThat(confirmCalls.get()).isEqualTo(callsBeforeReplay);
         assertThat(outboxFor(booking.getId())).filteredOn(e -> "BookingConfirmedEvent".equals(e.getEventType())).hasSize(1);
+    }
+
+    @Test
+    void shouldConvergeBookingPaymentMismatchesConfirmExhaustionAndRefundTasks() {
+        // 1. AWAITING_PAYMENT -> FAILED always emits BookingCancelledEvent and schedules SEAT_RELEASE
+        Booking awaitingFail = saveBooking(
+                "SCR-20261224-AWF1",
+                BookingStatus.AWAITING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+        transactionService.markReservationFailed(awaitingFail.getId(), "Reservation lost", false, "corr-awf");
+        assertThat(bookingRepository.findById(awaitingFail.getId()).orElseThrow().getStatus()).isEqualTo(BookingStatus.FAILED);
+        assertThat(outboxFor(awaitingFail.getId())).anyMatch(e -> "BookingCancelledEvent".equals(e.getEventType()));
+        assertThat(recoveryTaskRepository.findByBookingIdAndTaskType(awaitingFail.getId(), RecoveryTaskType.SEAT_RELEASE)).isPresent();
+
+        // 2. PaymentSuccessEvent colliding with already-FAILED booking queues durable PAYMENT_REFUND when Inventory is RELEASED
+        Booking failedMismatch = saveBooking(
+                "SCR-20261224-FM01",
+                BookingStatus.FAILED,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+        when(seatInventoryClient.getReservationStatus(eq(failedMismatch.getId()), anyString()))
+                .thenReturn(new SeatReservationLookupResult(
+                        failedMismatch.getId(), failedMismatch.getShowId(), InventoryReservationStatus.RELEASED, List.of("A1"), null));
+        BookingTransactionService.PaymentConfirmBeginResult mismatchBegin = transactionService.beginPaymentConfirmation(
+                UUID.randomUUID(), "PaymentSuccessEvent",
+                new PaymentSuccessEvent(UUID.randomUUID(), failedMismatch.getId(), failedMismatch.getBookingReference(),
+                        failedMismatch.getUserId(), failedMismatch.getUserEmail(), failedMismatch.getTotalAmount(),
+                        "INR", "TXN-FM-1", Instant.now()),
+                120000L
+        );
+        assertThat(mismatchBegin.action()).isEqualTo(BookingTransactionService.PaymentConfirmBeginAction.MISMATCH_RECONCILE);
+        paymentConfirmationExecutor.executeClaimedReconciliation(mismatchBegin.task(), "corr-fm-1");
+        assertThat(recoveryTaskRepository.findByBookingIdAndTaskType(failedMismatch.getId(), RecoveryTaskType.PAYMENT_REFUND))
+                .get().extracting(BookingRecoveryTask::getStatus).isEqualTo(RecoveryTaskStatus.SUCCEEDED);
+        verify(paymentClient).triggerRefund(eq(failedMismatch.getId()), anyString(), eq("corr-fm-1"));
+
+        // 3. SPLIT_BRAIN (Inventory CONFIRMED while booking is CANCELLED) keeps PAYMENT_RECONCILE FAILED and does NOT refund
+        Booking splitBrain = saveBooking(
+                "SCR-20261224-SB01",
+                BookingStatus.CANCELLED,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+        when(seatInventoryClient.getReservationStatus(eq(splitBrain.getId()), anyString()))
+                .thenReturn(new SeatReservationLookupResult(
+                        splitBrain.getId(), splitBrain.getShowId(), InventoryReservationStatus.CONFIRMED, List.of("A1"), null));
+        BookingTransactionService.PaymentConfirmBeginResult sbBegin = transactionService.beginPaymentConfirmation(
+                UUID.randomUUID(), "PaymentSuccessEvent",
+                new PaymentSuccessEvent(UUID.randomUUID(), splitBrain.getId(), splitBrain.getBookingReference(),
+                        splitBrain.getUserId(), splitBrain.getUserEmail(), splitBrain.getTotalAmount(),
+                        "INR", "TXN-SB-1", Instant.now()),
+                120000L
+        );
+        paymentConfirmationExecutor.executeClaimedReconciliation(sbBegin.task(), "corr-sb-1");
+        assertThat(recoveryTaskRepository.findByBookingIdAndTaskType(splitBrain.getId(), RecoveryTaskType.PAYMENT_RECONCILE))
+                .get().extracting(BookingRecoveryTask::getStatus).isEqualTo(RecoveryTaskStatus.FAILED);
+        assertThat(recoveryTaskRepository.findByBookingIdAndTaskType(splitBrain.getId(), RecoveryTaskType.PAYMENT_REFUND))
+                .isEmpty();
+
+        // 4. PAYMENT_CONFIRM exhaustion schedules PAYMENT_RECONCILE which self-heals CONFIRMING_PAYMENT -> CONFIRMED
+        Booking stuckConfirm = saveBooking(
+                "SCR-20261224-SC01",
+                BookingStatus.AWAITING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+        BookingTransactionService.PaymentConfirmBeginResult scBegin = transactionService.beginPaymentConfirmation(
+                UUID.randomUUID(), "PaymentSuccessEvent",
+                new PaymentSuccessEvent(UUID.randomUUID(), stuckConfirm.getId(), stuckConfirm.getBookingReference(),
+                        stuckConfirm.getUserId(), stuckConfirm.getUserEmail(), stuckConfirm.getTotalAmount(),
+                        "INR", "TXN-SC-1", Instant.now()),
+                120000L
+        );
+        transactionService.schedulePaymentReconcileAfterConfirmExhausted(scBegin.task(), "Inventory timeout");
+        when(seatInventoryClient.getReservationStatus(eq(stuckConfirm.getId()), anyString()))
+                .thenReturn(new SeatReservationLookupResult(
+                        stuckConfirm.getId(), stuckConfirm.getShowId(), InventoryReservationStatus.CONFIRMED, List.of("A1"), null));
+        BookingTransactionService.RecoveryClaimBatch recBatch =
+                transactionService.claimDuePaymentTasks(RecoveryTaskType.PAYMENT_RECONCILE, 10, 120000L);
+        BookingTransactionService.ClaimedRecoveryTask recTask = recBatch.tasks().stream()
+                .filter(t -> stuckConfirm.getId().equals(t.bookingId())).findFirst().orElseThrow();
+        paymentConfirmationExecutor.executeClaimedReconciliation(recTask, "corr-sc-1");
+        assertThat(bookingRepository.findById(stuckConfirm.getId()).orElseThrow().getStatus()).isEqualTo(BookingStatus.CONFIRMED);
+        assertThat(outboxFor(stuckConfirm.getId())).anyMatch(e -> "BookingConfirmedEvent".equals(e.getEventType()));
+
+        // 5. CONFIRMING_PAYMENT reconciled against EXPIRED Inventory -> EXPIRED + BookingExpiredEvent + PAYMENT_REFUND
+        Booking stuckExpired = saveBooking(
+                "SCR-20261224-SE01",
+                BookingStatus.AWAITING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+        BookingTransactionService.PaymentConfirmBeginResult seBegin = transactionService.beginPaymentConfirmation(
+                UUID.randomUUID(), "PaymentSuccessEvent",
+                new PaymentSuccessEvent(UUID.randomUUID(), stuckExpired.getId(), stuckExpired.getBookingReference(),
+                        stuckExpired.getUserId(), stuckExpired.getUserEmail(), stuckExpired.getTotalAmount(),
+                        "INR", "TXN-SE-1", Instant.now()),
+                120000L
+        );
+        transactionService.schedulePaymentReconcileAfterConfirmExhausted(seBegin.task(), "Inventory timeout");
+        when(seatInventoryClient.getReservationStatus(eq(stuckExpired.getId()), anyString()))
+                .thenReturn(new SeatReservationLookupResult(
+                        stuckExpired.getId(), stuckExpired.getShowId(), InventoryReservationStatus.EXPIRED, List.of("A1"), null));
+        BookingTransactionService.RecoveryClaimBatch seBatch =
+                transactionService.claimDuePaymentTasks(RecoveryTaskType.PAYMENT_RECONCILE, 10, 120000L);
+        BookingTransactionService.ClaimedRecoveryTask seTask = seBatch.tasks().stream()
+                .filter(t -> stuckExpired.getId().equals(t.bookingId())).findFirst().orElseThrow();
+        paymentConfirmationExecutor.executeClaimedReconciliation(seTask, "corr-se-1");
+        assertThat(bookingRepository.findById(stuckExpired.getId()).orElseThrow().getStatus()).isEqualTo(BookingStatus.EXPIRED);
+        assertThat(outboxFor(stuckExpired.getId())).anyMatch(e -> "BookingExpiredEvent".equals(e.getEventType()));
+        assertThat(recoveryTaskRepository.findByBookingIdAndTaskType(stuckExpired.getId(), RecoveryTaskType.PAYMENT_REFUND))
+                .get().extracting(BookingRecoveryTask::getStatus).isEqualTo(RecoveryTaskStatus.SUCCEEDED);
+        verify(paymentClient).triggerRefund(eq(stuckExpired.getId()), anyString(), eq("corr-se-1"));
+    }
+
+    @Test
+    void shouldNotStarveLeaseExpiredPaymentConfirmBehindOlderFailedTasks() {
+        Instant base = Instant.now().minus(2, ChronoUnit.HOURS).truncatedTo(ChronoUnit.MILLIS);
+
+        // Seed 60 older FAILED tasks across other task types (exceeding page size 50)
+        for (int i = 0; i < 60; i++) {
+            Booking other = saveBooking(
+                    "SCR-20261225-F" + String.format("%03d", i),
+                    BookingStatus.CANCELLED,
+                    ReservationMode.SYNC_HTTP,
+                    Instant.now().plusSeconds(300)
+            );
+            RecoveryTaskType otherType = switch (i % 3) {
+                case 0 -> RecoveryTaskType.SEAT_RELEASE;
+                case 1 -> RecoveryTaskType.STALE_LOCK_RECONCILE;
+                default -> RecoveryTaskType.PAYMENT_RECONCILE;
+            };
+            recoveryTaskRepository.saveAndFlush(BookingRecoveryTask.builder()
+                    .bookingId(other.getId())
+                    .taskType(otherType)
+                    .idempotencyKey("old-fail-" + otherType.name().toLowerCase() + "-" + other.getId())
+                    .reason("Historical failure #" + i)
+                    .status(RecoveryTaskStatus.FAILED)
+                    .retryCount(6)
+                    .maxRetries(6)
+                    .nextAttemptAt(base.plusSeconds(i))
+                    .lastAttemptAt(base.plusSeconds(i))
+                    .build());
+        }
+
+        // First lease-expired PAYMENT_CONFIRM task (newer nextAttemptAt than all 60 older FAILED tasks)
+        Booking starved1 = saveBooking(
+                "SCR-20261225-PC01",
+                BookingStatus.CONFIRMING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+        UUID event1 = UUID.randomUUID();
+        recoveryTaskRepository.saveAndFlush(BookingRecoveryTask.builder()
+                .bookingId(starved1.getId())
+                .taskType(RecoveryTaskType.PAYMENT_CONFIRM)
+                .idempotencyKey("pay-confirm-" + starved1.getId())
+                .reason("Confirm payment")
+                .status(RecoveryTaskStatus.PROCESSING)
+                .retryCount(5)
+                .maxRetries(6)
+                .nextAttemptAt(Instant.now().minusSeconds(60))
+                .lockedUntil(Instant.now().minusSeconds(5))
+                .sourceEventId(event1)
+                .sourceEventType("PaymentSuccessEvent")
+                .transactionReference("TXN-STARVED-1")
+                .build());
+
+        BookingTransactionService.RecoveryClaimBatch batch1 =
+                transactionService.claimDuePaymentTasks(RecoveryTaskType.PAYMENT_CONFIRM, 15, 120000L);
+        assertThat(batch1.expiredLeaseFailures()).isEqualTo(1);
+        assertThat(recoveryTaskRepository.findByBookingIdAndTaskType(starved1.getId(), RecoveryTaskType.PAYMENT_CONFIRM))
+                .get().extracting(BookingRecoveryTask::getStatus).isEqualTo(RecoveryTaskStatus.FAILED);
+        BookingRecoveryTask reconcile1 = recoveryTaskRepository
+                .findByBookingIdAndTaskType(starved1.getId(), RecoveryTaskType.PAYMENT_RECONCILE)
+                .orElseThrow();
+        assertThat(reconcile1.getStatus()).isEqualTo(RecoveryTaskStatus.PENDING);
+        assertThat(reconcile1.getSourceEventId()).isEqualTo(event1);
+        assertThat(reconcile1.getTransactionReference()).isEqualTo("TXN-STARVED-1");
+
+        // Trigger a second lease-expired PAYMENT_CONFIRM task and re-run claiming to verify idempotency (no duplicates)
+        Booking starved2 = saveBooking(
+                "SCR-20261225-PC02",
+                BookingStatus.CONFIRMING_PAYMENT,
+                ReservationMode.SYNC_HTTP,
+                Instant.now().plusSeconds(300)
+        );
+        recoveryTaskRepository.saveAndFlush(BookingRecoveryTask.builder()
+                .bookingId(starved2.getId())
+                .taskType(RecoveryTaskType.PAYMENT_CONFIRM)
+                .idempotencyKey("pay-confirm-" + starved2.getId())
+                .reason("Confirm payment 2")
+                .status(RecoveryTaskStatus.PROCESSING)
+                .retryCount(5)
+                .maxRetries(6)
+                .nextAttemptAt(Instant.now().minusSeconds(30))
+                .lockedUntil(Instant.now().minusSeconds(5))
+                .sourceEventId(UUID.randomUUID())
+                .sourceEventType("PaymentSuccessEvent")
+                .transactionReference("TXN-STARVED-2")
+                .build());
+
+        BookingTransactionService.RecoveryClaimBatch batch2 =
+                transactionService.claimDuePaymentTasks(RecoveryTaskType.PAYMENT_CONFIRM, 15, 120000L);
+        assertThat(batch2.expiredLeaseFailures()).isEqualTo(1);
+        assertThat(recoveryTaskRepository.findByBookingIdAndTaskType(starved2.getId(), RecoveryTaskType.PAYMENT_RECONCILE))
+                .get().extracting(BookingRecoveryTask::getStatus).isEqualTo(RecoveryTaskStatus.PENDING);
+
+        // Repeat scheduler invocation; starved1 must still have exactly one PAYMENT_RECONCILE row
+        transactionService.claimDuePaymentTasks(RecoveryTaskType.PAYMENT_CONFIRM, 15, 120000L);
+        long starved1ReconcileCount = recoveryTaskRepository.findAll().stream()
+                .filter(t -> starved1.getId().equals(t.getBookingId())
+                        && t.getTaskType() == RecoveryTaskType.PAYMENT_RECONCILE)
+                .count();
+        assertThat(starved1ReconcileCount).isEqualTo(1L);
     }
 
     private BookingRecoveryTask createDueReconcileTask(UUID bookingId, Instant nextAttemptAt) {

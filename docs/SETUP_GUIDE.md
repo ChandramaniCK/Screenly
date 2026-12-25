@@ -84,22 +84,27 @@ Recommended local service startup order (after infrastructure containers report 
    ```cmd
    mvn -f backend/pom.xml -pl booking-service spring-boot:run
    ```
-5. `api-gateway` (`8080`) — external entry point (start after downstream services are up):
+5. `payment-service` (`8085`) — payment expectations, simulated gateway, callback verification, reconciliation & auto-refund schedulers:
+   ```cmd
+   mvn -f backend/pom.xml -pl payment-service spring-boot:run
+   ```
+6. `api-gateway` (`8080`) — external entry point (start after downstream services are up):
    ```cmd
    mvn -f backend/pom.xml -pl api-gateway spring-boot:run
    ```
 
-> `payment-service` (`8085`), `notification-service` (`8086`), and `frontend` remain planned for Phases 5–7 and are not runnable yet.
+> `notification-service` (`8086`) and `frontend/` remain planned for Phases 6–7 and are not runnable yet.
 
 ### Optional Service & Integration Test Overrides
 - `booking-service` reads `CATALOG_SERVICE_HOST` (`localhost`), `CATALOG_SERVICE_PORT` (`8082`), `INVENTORY_SERVICE_HOST` (`localhost`), `INVENTORY_SERVICE_PORT` (`8084`), `INVENTORY_RESERVATION_MODE` (`SYNC_HTTP` or `ASYNC_EVENT`), `SCREENLY_MAX_ACTIVE_BOOKINGS_PER_USER` (`3`), `SCREENLY_INTERNAL_AUTH_MAX_AGE_SECONDS` (`60`), `SCREENLY_INTERNAL_SERVICE_MAX_AGE_SECONDS` (`60`), and `SCREENLY_SCHEDULING_ENABLED` (`true`).
 - Outside the `test` profile, services fail closed if required secrets are missing or too short:
   - `DB_PASSWORD` is required by `docker-compose.yml` (`:?`) and all persistent services.
   - `SCREENLY_JWT_SECRET` (minimum 32 bytes for HS256) is required by `user-service` and `api-gateway`.
-  - `SCREENLY_INTERNAL_AUTH_SECRET` (minimum 32 bytes) is required by `api-gateway`, `booking-service`, and `seat-inventory-service`.
-  - `SCREENLY_INTERNAL_SERVICE_SECRET` (minimum 32 bytes) is required by `booking-service` and `seat-inventory-service`. Production deployments must pair internal HMAC assertions with private-network isolation and/or mTLS between internal services because assertions remain valid for their short replay window (`60s` + `15s` clock skew).
+  - `SCREENLY_INTERNAL_AUTH_SECRET` (minimum 32 bytes) is required by `api-gateway`, `booking-service`, `seat-inventory-service`, and `payment-service`.
+  - `SCREENLY_INTERNAL_SERVICE_SECRET` (minimum 32 bytes) is required by `booking-service`, `seat-inventory-service`, and `payment-service`. Production deployments must pair internal HMAC assertions with private-network isolation and/or mTLS between internal services because assertions remain valid for their short replay window (`60s` + `15s` clock skew).
+  - `SCREENLY_PAYMENT_CALLBACK_ENABLED` defaults to `true`; when enabled, `SCREENLY_PAYMENT_CALLBACK_SECRET` (minimum 32 bytes) is validated at startup and `payment-service` fails fast if missing or too short. `SCREENLY_PAYMENT_CALLBACK_MAX_AGE_SECONDS` defaults to `300`, `SCREENLY_PAYMENT_CALLBACK_ALLOW_LEGACY_V1` defaults to `true` (rejecting `.` delimiters in legacy IDs; `v2` uses Base64url encoding), `SCREENLY_PAYMENT_STALE_PROCESSING_MS` defaults to `45000`, and `SCREENLY_PAYMENT_SIMULATED_TEST_DIRECTIVES` defaults safely to `false` (enable only in local dev/test).
   - `SCREENLY_ADMIN_PASSWORD` is referenced directly in `user-service/src/main/resources/application.yml` (`${SCREENLY_ADMIN_PASSWORD}`), so it must be set in the environment even when `SCREENLY_ADMIN_SEED_ENABLED=false`.
-- Running `booking-service` E2E tests in isolation (`mvn -f backend/pom.xml -pl booking-service test`) requires compiled sibling modules and `target/runtime-classpath.txt` files first (`mvn -f backend/pom.xml test-compile` or `mvn -f backend/pom.xml clean test`).
+- Running `booking-service`, `seat-inventory-service`, or `payment-service` E2E tests in isolation (`-pl <service> test`) requires compiled sibling modules and `target/runtime-classpath.txt` files first (`mvn -f backend/pom.xml test-compile` or `mvn -f backend/pom.xml clean test`).
 - Testcontainers integration tests in `booking-service` include `src/test/resources/docker-java.properties` (`api.version=1.44`) for Docker Desktop Engine 29+ compatibility; Docker Desktop must be running when executing `mvn -f backend/pom.xml clean test`.
 
 ## Step 4: Import into IntelliJ IDEA Community Edition

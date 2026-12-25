@@ -332,3 +332,41 @@ Chronological record of architectural decisions, implementations, and verificati
   - `PAYMENT_CONFIRM` retry exhaustion can leave a booking in `CONFIRMING_PAYMENT`; automated escalation/reconciliation is pending.
   - Redis pre-commit lock TTL (`15s`) can expire during unusually slow (`>15s`) database commits; PostgreSQL remains authoritative, and a delayed-commit test/hardening is pending.
   - Phase 5 Payment Service (`payment-service`) must handle out-of-order `BookingCancelledEvent` / `BookingExpiredEvent` and automatic refund reconciliation idempotently.
+
+---
+
+## 2026-12-24 — Phase 5: Payment Service Implementation, Security & E2E Hardening
+
+- **Implemented `payment-service` (`8085`, `screenly_payments`)**:
+  - Updated `backend/payment-service/pom.xml`, `application.yml`, and `.env.example` (`SCREENLY_PAYMENT_CALLBACK_SECRET`, `SCREENLY_PAYMENT_CALLBACK_MAX_AGE_SECONDS`), configuring fail-closed `X-Internal-Auth`, `X-Internal-Service-Auth`, and webhook callback secret checks.
+  - Created Flyway `V1__init_payments_schema.sql` with `payment_expectations` (supporting nullable metadata for out-of-order terminal events + `chk_payment_expectations_open_fields`), `payments` (`uk_payments_user_idempotency` + `UNIQUE (booking_id)` + `@Version`), `refunds` (`UNIQUE (payment_id)` & `UNIQUE (booking_id)`), `payment_callbacks` (`UNIQUE (provider_name, callback_id)`), `outbox_events`, and `processed_events`.
+  - Implemented `PaymentGatewayProvider` and deterministic `SimulatedPaymentGatewayProvider` (zero fake production credentials, test directives `SUCCESS` / `DECLINE` / `ASYNC_PENDING` / `TIMEOUT` gated by `screenly.payment.simulated.allow-test-directives`).
+  - Implemented `PaymentServiceImpl`, `PaymentTransactionService`, `PaymentController` (`/api/payments/**`), `PaymentCallbackController` (`/api/payments/callbacks/provider`), `InternalPaymentController` (`/api/payments/internal/bookings/{bookingId}` & `/refund`), and `PaymentMapper`.
+  - Implemented `PaymentBookingConsumer` (PostgreSQL `INSERT ... ON CONFLICT (event_id) DO NOTHING`, `.DLT` routing via `KafkaConsumerConfig`), short-TX lease-fenced `PaymentOutboxRelay` emitting `PaymentSuccessEvent`, `PaymentFailedEvent`, and `PaymentRefundedPayload` (`screenly.payment.refunded`), `PaymentReconciliationScheduler` + `PaymentReconciliationExecutor`, and `PaymentRefundScheduler` + `RefundExecutor`.
+- **Cross-Service & Test Hardening**:
+  - Pre-created 3-partition Kafka topics in `PaymentBookingInventoryLiveE2ETest` before launching child services so `booking-service` starting before `payment-service` does not trigger 1-partition broker auto-creation followed by 3-partition expansion (production deployments should likewise pre-create topics with `3` partitions or disable broker auto-creation).
+  - Added `@EmbeddedKafka` to `booking-service` `BookingSecurityTrustBoundaryContextTest` to remove the `localhost:9092` `KafkaAdmin` timeout while keeping `KafkaAdmin` active and preserving all assertions.
+  - Migrated `PaymentServiceSecurityAndValidationTest` (`4` tests) to PostgreSQL 16 + Kafka Testcontainers for `ON CONFLICT` paths; added `PaymentLifecycleAndRecoveryIntegrationTest` (`5` tests covering happy path, decline, idempotency, out-of-order cancel/expiry, late callback auto-refund, timeout recovery, crash recovery, lease expiry, `.DLT` routing, concurrency, and reconcile/refund retry exhaustion), `PaymentBookingInventoryLiveE2ETest` (`1` live 6-service E2E test including live auto-refund), `PaymentRepositoryFlywayTest` (`1` H2 Flyway test), `PaymentWebMvcSliceTest` (`2` slice tests including `502`/`503`/validation), and `PaymentOutboxAndRefundUnitTest` (`5` unit tests).
+  - Tracked Phase 4 follow-ups still intentionally open outside Phase 5 scope: deferred `ShowCancelledEvent` emission in `event-catalog-service`, `PAYMENT_CONFIRM` retry exhaustion escalation in `CONFIRMING_PAYMENT`, and slow (`>15s`) DB commit pre-commit TTL window in `seat-inventory-service`.
+- **Verification**:
+  - Verified full 9-module backend test suite: `mvn -f backend/pom.xml clean test` (`172/172` passing: `5` `screenly-common`, `12` `api-gateway`, `13` `user-service`, `19` `event-catalog-service`, `65` `booking-service`, `40` `seat-inventory-service`, `18` `payment-service`, `0` failures, `0` errors, `0` skipped), `mvn -f backend/pom.xml clean package -DskipTests`, and `git diff --check`.
+
+---
+
+## 2026-12-24 — Phase 5 Critical Audit Remediation
+
+- **High #1 — Late provider success after `FAILED` & `INITIATED` grace window**:
+  - Increased `screenly.payment.reconcile.stale-processing-ms` default from `15000` to `45000` (`SCREENLY_PAYMENT_STALE_PROCESSING_MS`) and guarded `NOT_FOUND` on `INITIATED` inside `PaymentTransactionService.applyPaymentReconciliationOutcome` so in-flight charges within the grace window retry rather than failing prematurely.
+  - Updated `applyPaymentSucceededLocked`, `applyProviderChargeResult`, `processProviderCallback`, `applyTerminalExpectationAndTriggerRefundIfPaid`, and `ensureRefundForTerminalOrLateSuccess` so late `SUCCEEDED` outcomes after `FAILED` (callback or slow sync charge) never emit `PaymentSuccessEvent`, preserve audit failure context, atomically create/recover idempotent `Refund(PENDING)` records, and converge `FAILED -> CANCELLED`/`EXPIRED` expectations.
+- **High #2 — Booking/Payment reconciliation convergence (`V6`)**:
+  - Added Flyway `V6__payment_refund_recovery.sql` (`PAYMENT_REFUND` task type), unidirectional `PaymentClient` (`X-Internal-Service-Auth`, no circular sync calls), `BookingRecoveryScheduler` `PAYMENT_REFUND` execution, `PAYMENT_CONFIRM` exhaustion escalation into `PAYMENT_RECONCILE` (self-healing `CONFIRMING_PAYMENT -> CONFIRMED` or failing/expiring with `PAYMENT_REFUND`), and forced cancellation/release emission on `AWAITING_PAYMENT -> FAILED`.
+- **Medium #3 — `PaymentOutboxRelay` lease fencing**:
+  - Added `lockedUntil` to `ClaimedOutboxEvent` and `AND e.lockedUntil = :expectedLockedUntil` to `OutboxEventRepository.markPublishedIfProcessing` and `markAttemptFailedIfProcessing`.
+- **Medium #4 — Final-attempt refund recovery & honest `FAILED` refund handling**:
+  - Added `verifyRefund` to `PaymentGatewayProvider` and `SimulatedPaymentGatewayProvider`, replaced blind `failExpiredLeasesAtMaxRetries` in `claimDueRefundBatch` with a `verify-only` pass (`claimExpiredLeasesAtMaxRetriesBatch`), and updated `triggerInternalRefund` / `InternalPaymentController` to return `409 REFUND_FAILED_REQUIRES_RETRY` unless `retryIfFailed=true` (safely keeping the deterministic `idempotencyKey` and verifying before retrying).
+- **Medium #5 & Low #6 — Gateway edge block, config hardening, callback `v2` encoding, and Kafka topics**:
+  - Added `isBlockedInternalPaymentEndpoint` to `api-gateway` `JwtAuthenticationFilter` (`403` for `/api/payments/internal/**` and `/api/payments/callbacks/**` even without JWT or with `ADMIN` JWT).
+  - Enforced startup validation of `SCREENLY_PAYMENT_CALLBACK_SECRET` when `SCREENLY_PAYMENT_CALLBACK_ENABLED=true`, switched `SCREENLY_PAYMENT_SIMULATED_TEST_DIRECTIVES` default to `false` (added to `.env.example`), implemented Base64url `v2` canonical HMAC signing in `PaymentCallbackSignatureService` (preserving safe legacy `v1` without `.` delimiter), and declared 3-partition `PAYMENT_SUCCESS` & `PAYMENT_FAILED` `NewTopic` beans in `booking-service` `KafkaTopicConfig`.
+- **Verification**:
+  - Full 9-module backend test suite: `mvn -f backend/pom.xml clean test` (`178/178`: `5` `screenly-common`, `13` `api-gateway`, `13` `user-service`, `19` `event-catalog-service`, `66` `booking-service`, `40` `seat-inventory-service`, `22` `payment-service`, `0` failures, `0` errors, `0` skipped). Surefire reports and full log archived prior to `clean package`.
+  - Packaging & whitespace verification: `mvn -f backend/pom.xml clean package -DskipTests` and `git diff --check`.

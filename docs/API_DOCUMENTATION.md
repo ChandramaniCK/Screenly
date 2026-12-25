@@ -150,7 +150,28 @@ All Booking Service endpoints authenticate requests via Gateway-injected identit
 - Only `GET /api/inventory/shows/**`, `/actuator/health`, and `/actuator/info` are permitted without authentication.
 - `api-gateway` strips client-supplied `X-User-*`, `X-Internal-Auth`, `X-Internal-Service-Auth`, and `X-Internal-Service` headers before routing.
 - `/api/inventory/reservations/**` requires `ROLE_INTERNAL_SERVICE` authenticated via `X-Internal-Service-Auth` + `X-Internal-Service` (signed by `InternalServiceAssertionService` over `serviceName`, `timestamp`, `httpMethod`, and canonical `requestPath` using HMAC-SHA256 with `SCREENLY_INTERNAL_SERVICE_SECRET` >= 32 bytes and constant-time comparison). `SeatInventoryClient` signs all sync, lookup, confirm, and release calls consistently and forwards `X-User-Id` only when user context exists for audit tracing; forwarded user headers alone never grant authentication (`401 UNAUTHORIZED` when missing, `403 FORBIDDEN` when presenting user auth without service auth).
-- Private-network isolation and/or mTLS remain required between `booking-service` and `seat-inventory-service` to protect assertions within the short (`60s` + `15s` skew) validity window.
+- Private-network isolation and/or mTLS remain required between internal services (`booking-service`, `seat-inventory-service`, `payment-service`) to protect assertions within the short (`60s` + `15s` skew) validity window.
+
+---
+
+## Payment Endpoints (`/api/payments/**` — `payment-service` on `8085`)
+
+### External User & Admin Endpoints (`/api/payments/**` — Requires Valid Gateway `X-Internal-Auth`)
+
+| Method | Path | Role | Headers / Params | Response / Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `POST` | `/api/payments` | Owner `USER` or `ADMIN` | Required `Idempotency-Key` (max 128 chars, non-blank); Body `{ bookingId, paymentMethod, amount?, currency?, simulationScenario? }` (`CARD`, `UPI`, `NET_BANKING`, `WALLET`; test directives gated by `screenly.payment.simulated.allow-test-directives`) | `201 Created` (`SUCCEEDED` / `FAILED`), `202 Accepted` (`PROCESSING` on `ASYNC_PENDING` or `TIMEOUT`), `200 OK` (exact idempotent replay); `400` on missing/blank key or amount/currency mismatch; `403` non-owner; `404` unknown booking expectation; `409 IDEMPOTENCY_KEY_REUSED` / `PAYMENT_ALREADY_EXISTS` / `BOOKING_CANCELLED` / `BOOKING_EXPIRED` / `PAYMENT_WINDOW_EXPIRED`; `502` on provider protocol violation; `503` on provider outage when unpersisted |
+| `GET` | `/api/payments` | `USER`, `ADMIN` | Query `?page=0&size=20&sortBy=createdAt&sortDir=desc` (`page >= 0`, `1 <= size <= 50`, allowlisted sort fields `createdAt`, `updatedAt`, `amount`, `status`) | `200 OK` — `ApiResponse<PageResponse<PaymentResponse>>`; `400` on invalid page/size/`INVALID_SORT` |
+| `GET` | `/api/payments/{paymentId}` | Owner `USER` or `ADMIN` | Path UUID | `200 OK` — `ApiResponse<PaymentResponse>` (including `RefundResponse` when present); `403` non-owner; `404` |
+| `GET` | `/api/payments/booking/{bookingId}` | Owner `USER` or `ADMIN` | Path UUID | `200 OK` — `ApiResponse<PaymentResponse>`; `403` non-owner; `404` |
+
+### Internal Service & Callback Endpoints (`ROLE_INTERNAL_SERVICE` Only — Blocked Externally at Gateway)
+
+| Method | Path | Auth & Headers | Response / Behavior Summary |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/payments/callbacks/provider` | `X-Internal-Service-Auth` + `X-Internal-Service` + `X-Provider-Signature` + `X-Provider-Timestamp` | Blocked externally at `api-gateway` (`403`). Verifies HMAC-SHA256 signature using unambiguous Base64url `v2` canonicalization (`v2.{ts}.{b64(callbackId)}...`; safe legacy `v1` without `.` delimiter optionally accepted via `SCREENLY_PAYMENT_CALLBACK_ALLOW_LEGACY_V1`, default `true`; max age `300s`, clock skew `15s`; startup fails fast if `SCREENLY_PAYMENT_CALLBACK_ENABLED=true` and secret `<32` bytes), deduplicates `(provider_name, callback_id)` via `ON CONFLICT DO NOTHING`, ignores late `FAILED` over `SUCCEEDED`, and routes late `SUCCEEDED` after `CANCELLED`/`EXPIRED`/`FAILED` to durable auto-refund without emitting `PaymentSuccessEvent`. `401` on invalid assertion or `INVALID_CALLBACK_SIGNATURE`. |
+| `GET` | `/api/payments/internal/bookings/{bookingId}` | `X-Internal-Service-Auth` + `X-Internal-Service` | Blocked externally at `api-gateway` (`403`). Returns internal `PaymentStatusSummaryResponse` (expectation + payment + refund state). |
+| `POST` | `/api/payments/internal/bookings/{bookingId}/refund` | `X-Internal-Service-Auth` + `X-Internal-Service` + optional `{ reason?, retryIfFailed? }` | Blocked externally at `api-gateway` (`403`). Ensures an idempotent `Refund` record exists and triggers immediate execution if `Payment` is `SUCCEEDED`. Returns honest status messages (`Refund already completed`, `Refund already in progress`, `Refund queued for processing`). Against a `FAILED` refund, returns `409 REFUND_FAILED_REQUIRES_RETRY` unless `retryIfFailed=true`, which safely resets `FAILED -> PENDING` with the same `idempotencyKey` and forces `verifyRefund` before re-issuing. |
 
 ---
 
@@ -158,5 +179,4 @@ All Booking Service endpoints authenticate requests via Gateway-injected identit
 
 | Service | Base Path | Auth | Planned Phase |
 | :--- | :--- | :--- | :--- |
-| `payment-service` | `/api/payments/**` | `USER`, `ADMIN` | Phase 5 |
 | `notification-service` | `/api/notifications/**` | `USER`, `ADMIN` | Phase 6 |

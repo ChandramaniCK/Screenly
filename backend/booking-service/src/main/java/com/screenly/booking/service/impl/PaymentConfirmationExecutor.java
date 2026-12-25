@@ -1,5 +1,6 @@
 package com.screenly.booking.service.impl;
 
+import com.screenly.booking.client.PaymentClient;
 import com.screenly.booking.client.SeatInventoryClient;
 import com.screenly.booking.client.SeatReservationLookupResult;
 import com.screenly.booking.entity.RecoveryTaskStatus;
@@ -15,6 +16,8 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.util.UUID;
+
 /**
  * Executes leased Inventory payment-confirmation and payment-mismatch reconciliation calls outside database
  * transactions, preserving atomic lease-fenced state transitions in PostgreSQL.
@@ -27,6 +30,7 @@ public class PaymentConfirmationExecutor {
     private final BookingTransactionService transactionService;
     private final SeatInventoryClient seatInventoryClient;
     private final SeatReleaseExecutor seatReleaseExecutor;
+    private final PaymentClient paymentClient;
     private final ObjectProvider<MeterRegistry> meterRegistryProvider;
 
     @Value("${screenly.booking.recovery.lease-duration-ms:120000}")
@@ -64,6 +68,7 @@ public class PaymentConfirmationExecutor {
                     correlationId
             );
             incrementCounter("screenly.booking.payment.refund_required", "reason", ex.getErrorCode());
+            executeImmediatePaymentRefund(task.bookingId(), correlationId);
             return;
         } catch (DownstreamServiceException ex) {
             handleRetryableConfirmationError(task, ex.getMessage());
@@ -110,6 +115,11 @@ public class PaymentConfirmationExecutor {
 
         BookingTransactionService.PaymentReconcileOutcome outcome =
                 transactionService.applyPaymentReconcileOutcome(task, lookup, correlationId);
+        if (outcome.confirmHealed()) {
+            log.info("Self-healed CONFIRMING_PAYMENT booking {} to CONFIRMED via PAYMENT_RECONCILE", task.bookingId());
+            incrementCounter("screenly.booking.payment.confirm_healed", "reason", "inventory_already_confirmed");
+            return;
+        }
         if (outcome.splitBrainAnomaly()) {
             log.error("SPLIT_BRAIN detected on PAYMENT_RECONCILE for booking {} (task {}): Inventory is CONFIRMED while booking is terminal",
                     task.bookingId(), task.id());
@@ -117,9 +127,84 @@ public class PaymentConfirmationExecutor {
             return;
         }
 
-        incrementCounter("screenly.booking.payment.refund_required", "reason", "terminal_booking_payment");
+        if (outcome.refundQueued() || outcome.releaseTriggered()) {
+            incrementCounter("screenly.booking.payment.refund_required", "reason", "terminal_booking_payment");
+        }
         if (outcome.releaseTriggered()) {
             seatReleaseExecutor.executeImmediateRelease(task.bookingId(), correlationId);
+        }
+        if (outcome.refundQueued()) {
+            executeImmediatePaymentRefund(task.bookingId(), correlationId);
+        }
+    }
+
+    public void executeImmediatePaymentRefund(UUID bookingId, String correlationId) {
+        if (bookingId == null) {
+            return;
+        }
+        transactionService.claimSinglePaymentRefundTask(bookingId, leaseDurationMs)
+                .ifPresent(task -> executeClaimedPaymentRefund(task, correlationId));
+    }
+
+    public void executeClaimedPaymentRefund(
+            BookingTransactionService.ClaimedRecoveryTask task,
+            String correlationId
+    ) {
+        PaymentClient.RefundTriggerResult result;
+        try {
+            result = paymentClient.triggerRefund(task.bookingId(), task.reason(), correlationId);
+        } catch (BadRequestException ex) {
+            transactionService.markRecoveryPermanentFailure(
+                    task.id(),
+                    task.lockedUntil(),
+                    task.retryCount(),
+                    ex.getMessage()
+            );
+            incrementCounter("screenly.booking.payment.refund_failed", "reason", "bad_request");
+            return;
+        } catch (RuntimeException ex) {
+            BookingTransactionService.RecoveryAttemptOutcome outcome = transactionService.markRecoveryRetryOrExhausted(
+                    task,
+                    initialBackoffMs,
+                    maxBackoffMs,
+                    ex.getMessage()
+            );
+            if (outcome.updated() && outcome.nextStatus() == RecoveryTaskStatus.FAILED) {
+                log.error("PAYMENT_REFUND task {} for booking {} exhausted retries: {}",
+                        task.id(), task.bookingId(), ex.getMessage());
+                incrementCounter("screenly.booking.payment.refund_failed", "reason", "retries_exhausted");
+            }
+            return;
+        }
+
+        switch (result.outcome()) {
+            case SUCCEEDED, QUEUED_OR_IN_PROGRESS ->
+                    transactionService.markRecoverySucceeded(task.id(), task.lockedUntil());
+            case NO_PAYMENT, NOT_REFUNDABLE -> {
+                log.info("PAYMENT_REFUND task {} for booking {} completed without refund ({}): {}",
+                        task.id(), task.bookingId(), result.outcome(), result.detail());
+                transactionService.markRecoverySucceeded(task.id(), task.lockedUntil());
+            }
+            case NOT_FOUND -> {
+                // Payment projection/row may still be in flight; retry with backoff until exhausted.
+                transactionService.markRecoveryRetryOrExhausted(
+                        task,
+                        initialBackoffMs,
+                        maxBackoffMs,
+                        result.detail() != null ? result.detail() : "Payment not yet visible in payment-service"
+                );
+            }
+            case FAILED_REQUIRES_MANUAL_RETRY -> {
+                log.error("PAYMENT_REFUND task {} for booking {} halted because payment-service refund is FAILED: {}",
+                        task.id(), task.bookingId(), result.detail());
+                transactionService.markRecoveryPermanentFailure(
+                        task.id(),
+                        task.lockedUntil(),
+                        task.retryCount(),
+                        result.detail() != null ? result.detail() : "Refund failed in payment-service"
+                );
+                incrementCounter("screenly.booking.payment.refund_failed", "reason", "provider_refund_failed");
+            }
         }
     }
 
@@ -141,9 +226,11 @@ public class PaymentConfirmationExecutor {
             return;
         }
         if (outcome.nextStatus() == RecoveryTaskStatus.FAILED) {
-            log.error("PAYMENT_CONFIRM task {} for booking {} exhausted retries ({}) and is marked FAILED: {}",
+            log.error("PAYMENT_CONFIRM task {} for booking {} exhausted retries ({}) and is marked FAILED; "
+                            + "scheduling durable PAYMENT_RECONCILE: {}",
                     task.id(), task.bookingId(), outcome.retryCount(), errorMessage);
             incrementCounter("screenly.booking.payment.confirm_failed", "reason", "retries_exhausted");
+            transactionService.schedulePaymentReconcileAfterConfirmExhausted(task, errorMessage);
         } else {
             incrementCounter("screenly.booking.payment.confirm_retry", "stage", "inventory_http");
         }
